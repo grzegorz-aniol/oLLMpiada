@@ -46,9 +46,8 @@ master, players and UI never import chess directly:
 | `context(state, ...)` | The prompt context for the side to move: position, legal moves, turn, turn limit (`None` without one), whether the turn is move-only (`move_only(turn)`), draw offer and rejection (implemented once in the base class) |
 | `prompt_values(context)` | Values for the placeholders only this game's templates use, every sentence worded per turn: chess the opening length and its draw-offer, choose-move and retry sentences, bridge its retry sentence (see [prompts](prompts.md#prompts)) |
 | `answer_format(context)` | The LLM answer-format section of the turn, which names the heading of the game's legal-move list (see [answer formats](prompts.md#answer-formats)) |
-| `decision_section(context)` | The section of the turn that only decision players read, saying what each action leads to; empty in the base class, which bridge keeps, and in chess's move-only turns (see [answer formats](prompts.md#answer-formats)) |
 | `questions` | The decision questions' wording, a `Questions` (see [answer formats](prompts.md#answer-formats)) |
-| `prompt(context)` | The `Prompt` of a turn: its `system` and `user` parts, rendered from the two templates with the values every game has and `prompt_values`, plus `answer_format`, `decision_section` and `questions` (implemented once in the base class, which adds no words) |
+| `prompt(context)` | The `Prompt` of a turn: its `system` and `user` parts, rendered from the two templates with the values every game has and `prompt_values`, plus `answer_format` and `questions` (implemented once in the base class, which adds no words) |
 | `record(state, outcome, players, start)` | The game's native record saved with each game (`outcome` is `None` for an aborted game), and `record_extension` (for chess PGN, `pgn`; for bridge [PBN](bridge.md#record), `pbn`); `start` is the number of the game's [start](turns.md#turn-loop) in its competition, which bridge records as the board number and chess ignores |
 
 - **Rule:** a new game adds one module under `games/`, its prompt text and one

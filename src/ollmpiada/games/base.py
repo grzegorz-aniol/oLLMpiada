@@ -131,16 +131,18 @@ class Questions:
 @dataclass(frozen=True)
 class Prompt:
     """Every word a player shows its model for one turn, all from the game: the game-wide rules
-    (`system`), the turn at hand (`user`), the LLM answer format and, for a decision player, its
-    own section and questions."""
+    (`system`), the turn at hand (`user`), the LLM answer format and the decision questions."""
 
     system: str
     user: str
     answer_format: str
     """The LLM answer-format section, which an LLM player puts between the two parts."""
     questions: Questions
-    decision_section: str = ""
-    """The section a decision player puts between the two parts; empty for none."""
+
+    @property
+    def text(self) -> str:
+        """Both parts as one text, for players that take a single input."""
+        return f"{self.system}\n{self.user}"
 
 
 class Game[S](ABC):
@@ -287,11 +289,6 @@ class Game[S](ABC):
     def answer_format(self, ctx: PromptContext) -> str:
         """The LLM answer-format section of the turn: its heading and what to answer."""
 
-    def decision_section(self, ctx: PromptContext) -> str:
-        """The section of the turn that only decision players read: its heading and what each
-        choice means. The default is none."""
-        return ""
-
     def prompt(self, ctx: PromptContext) -> Prompt:
         """Fill the game's templates with the values every game has and its `prompt_values`;
         every word comes from the game."""
@@ -310,7 +307,6 @@ class Game[S](ABC):
             _render(self.user_template, values),
             self.answer_format(ctx),
             self.questions,
-            self.decision_section(ctx),
         )
 
 

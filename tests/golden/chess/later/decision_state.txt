@@ -25,15 +25,6 @@ A referee enforces these rules:
   your opponent's next answer only, and any move declines it. To accept your
   opponent's pending offer, answer with the action accept_draw.
 
-DECISIONS
-
-This turn you choose one action:
-- move: you play one move from LEGAL MOVES. Only together with a move may you offer
-  a draw. If your opponent accepts it on their turn, the game ends in a draw.
-- resign: you give up and lose the game.
-- accept_draw: you accept the draw your opponent offered, and the game ends in a
-  draw. Allowed only while their offer is pending.
-
 POSITION
 
 FEN: rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1

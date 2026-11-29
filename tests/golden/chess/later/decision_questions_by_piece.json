@@ -4,7 +4,7 @@
     "instructions": "What do you do this turn?",
     "criteria": {
       "move": "You play a move",
-      "resign": "You give up and lose the game",
+      "resign": "You give up and lose the game; resign only in a hopeless position",
       "accept_draw": "You accept your opponent's draw offer, and the game ends in a draw"
     }
   },
@@ -12,7 +12,7 @@
     "type": "choice",
     "instructions": "Do you offer a draw together with your move?",
     "criteria": {
-      "yes": "You offer your opponent a draw",
+      "yes": "You offer your opponent a draw; if they accept it on their turn, the game ends in a draw",
       "no": "You do not offer a draw"
     }
   },

@@ -14,9 +14,9 @@ What both players are told each turn, and how each player adapter asks for the a
   offers draws and shows the whole board, bridge plays one card from a hidden
   hand, and sentences worded for both fit neither. Every sentence a model or
   decision model reads belongs to its game: the templates, the retry sentence,
-  the LLM answer format, the decision section and questions and the game master's
-  rejections of a broken referee rule. Shared code keeps only the control
-  interface (`Game`, `GameMaster`, the turn loop) and each player's transport (the output tool, the
+  the LLM answer format, the decision questions and the game master's rejections
+  of a broken referee rule. Shared code keeps only the control interface (`Game`,
+  `GameMaster`, the turn loop) and each player's transport (the output tool, the
   JSON shape, parsing the answer into an action and a move). It words only what
   describes the answer and not the game: the LLM answer schema's descriptions
   (see [answer formats](#answer-formats)), the quote of a rejected answer (`you
@@ -24,11 +24,8 @@ What both players are told each turn, and how each player adapter asks for the a
   answer format: ...`).
 - **Rule:** both players receive the same templates, rendered the same way. The
   only differences are those the position dictates (own side, own turn) and the
-  answer format, which depends on the player adapter: the LLM answer format, or
-  the decision section and questions, all worded by the game. The LLM reads what
-  each action means in its answer schema; a decision player gets no schema, so a
-  game with actions to choose from says it in the decision section and the option
-  texts instead (see [answer formats](#answer-formats)). In a game with hidden
+  answer format, which depends on the player adapter: the LLM answer format or the
+  decision questions, both worded by the game. In a game with hidden
   information the position is the mover's view (next rule), so the two players
   see different cards, never different wording.
 - **Rule:** in a hidden-information game the position text (`describe`) holds
@@ -45,9 +42,9 @@ What both players are told each turn, and how each player adapter asks for the a
 - **Decision:** the prompt has two parts. The **system** part holds what is true
   for the whole game: role and goal, game rules and referee rules. The **user**
   part holds only the turn at hand: the current state and what to answer now. The
-  standing rules stay apart from the turn, and between them the LLM adapter puts
-  its answer format and the decision adapter its decision section. The names
-  follow chat roles, but no player sends the system part as a system message (see [answer formats](#answer-formats)).
+  standing rules stay apart from the turn, and the LLM adapter puts its answer
+  format between them. The names follow chat roles, but no player sends the
+  system part as a system message (see [answer formats](#answer-formats)).
 
 System part, in order:
 
@@ -115,9 +112,9 @@ its game needs. A game without a [turn limit](results.md#end-of-game) has no
 them out.
 
 The `Prompt` a game renders also carries its LLM answer format
-(`Game.answer_format`), its decision section (`Game.decision_section`) and its
-decision questions (`Game.questions`), see [answer formats](#answer-formats). The
-game master's rejections of a broken referee rule come from `Game.rejection`: for a resignation or draw offer in a
+(`Game.answer_format`) and its decision questions (`Game.questions`), see
+[answer formats](#answer-formats). The game master's rejections of a broken
+referee rule come from `Game.rejection`: for a resignation or draw offer in a
 move-only turn chess says `resigning and draw offers start with your move 6; play
 a move`, bridge `bridge has no resigning or draw offers; play a card`; for the
 action `move` without a move chess says `the action is move but no move was
@@ -127,17 +124,17 @@ given`, bridge `the answer names no card; play a card`.
   LLM reads: both parts, the game's templates and `prompt_values`, its LLM answer
   format, the layout of the LLM message and the answer schema with its
   descriptions, so runs with different prompts are not compared by accident. It
-  does not cover the decision section, the decision questions or the wording of
-  rejections: runs before and after a change to these share a version, so tell
-  them apart by commit.
+  does not cover the decision questions or the wording of rejections, and a run's
+  files record no commit: name the commit with the results, so runs that differ
+  only in these can be told apart.
   `prompt_version` in `competition.py` hashes, for the two sample turns of
   `sample_requests`, an opening turn and a later one in the start of `SAMPLE_SEED`
   (for bridge the opening lead), the LLM message (`llm_message`) and the JSON
   schema of the answer model that turn asks for (`answer_type`), so it covers both
   answer formats and both schemas; the answer format sits at the system/user boundary, so moving text
   between the parts changes the version too.
-- **Rule:** a change to model-facing text, the decision section and questions
-  included, is a deliberate decision, never a side effect of a refactor: the
+- **Rule:** a change to model-facing text, the decision questions included, is a
+  deliberate decision, never a side effect of a refactor: the
   [golden test](../testing.md#golden-prompts) pins the sample turns as each player
   sends them and fails on any change. Regenerate its files in the same change and
   name the new prompt version in the change's description if it changed.
@@ -193,8 +190,7 @@ names the three fields, and only `move` in a move-only turn; bridge names only
 - **Rule:** a game's answer format and its user template are one unit: the answer
   format tells the model to answer exactly as listed under the heading of the
   legal moves in the same game's template (chess LEGAL MOVES, bridge LEGAL CARDS),
-  so no other file depends on that heading. Chess's decision section names the
-  same heading, so it belongs to that unit.
+  so no other file depends on that heading.
 - **Sensitive:** the move-only sentence says "an object with one field: move",
   not just "one field: move": the schema asks for a JSON object, and without the
   word the sentence reads as "write the move". On 2026-11-28 Bielik 11B v3.1
@@ -249,12 +245,8 @@ Reasoning tokens are known when the model reports them (OpenAI
   output mode, which is model config like `max_tokens`.
 
 **Decision players** call the SystemOne API: `POST {model, state, questions}`,
-where `state` is the system part, the game's decision section
-(`Prompt.decision_section`) if the turn has one, then the user part
-(`decision_state` in `players/decision.py`), and every question is a `choice`.
-Chess has a DECISIONS section in every turn that is not move-only, saying what
-each action and a draw offer lead to; bridge and every move-only turn have none.
-The game words each question's instruction and each fixed
+where `state` is the prompt text, system part then user part, and every
+question is a `choice`. The game words each question's instruction and each fixed
 option's description (`Game.questions`, a `Questions` in `games/base.py`; chess
 asks `Which move do you play?`, bridge `Which card do you play?`); the player
 supplies only the question names and the options:
@@ -264,6 +256,12 @@ supplies only the question names and the options:
 | `action` | `move`, `resign`, plus `accept_draw` only while an offer is pending; not asked in a move-only turn |
 | `move` | every legal move, keyed by its id (`e2e4`), described by its label (`e4`); replaced by `piece` and `move_<key>` past `max_options` (below) |
 | `offer_draw` | `yes`, `no`; not asked in a move-only turn |
+
+- **Rule:** chess describes each fixed option by what choosing it causes (`resign`:
+  you lose the game), the counterpart of the LLM answer schema's descriptions,
+  which a decision player never reads. Such meaning belongs in a question's
+  instruction or its options, never in an extra section of `state`: every question
+  of the query shares the `state`, so it would change the `move` question too.
 
 The response must contain each choice under its question name, either at the top
 level or inside `answers`, `results`, `result`, `output`, `data` or

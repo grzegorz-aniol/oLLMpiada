@@ -360,6 +360,7 @@ def test_prompt_puts_rules_in_system_and_the_turn_in_user():
     assert "Unless you resign or accept a draw, choose exactly one move" in prompt.user
     assert "referee" not in prompt.user.lower()
     assert "$" not in prompt.system + prompt.user
+    assert prompt.text == f"{prompt.system}\n{prompt.user}"
 
     retry = game.prompt(dataclasses.replace(ctx, rejection="illegal move Ke2"))
     assert retry.system == prompt.system

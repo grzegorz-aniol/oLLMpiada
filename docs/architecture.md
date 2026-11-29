@@ -56,8 +56,8 @@ what adding a game may touch is ruled in
 ### Players
 
 One adapter per provider `api` (see [provider fields](configuration.md#provider-fields)). A player receives the game's prompt (system and user
-part, LLM answer format, decision section and questions, all worded by the game)
-and the turn's legal moves, shows its model the parts its transport uses, calls the model and
+part, LLM answer format and decision questions, all worded by the game) and the
+turn's legal moves, shows its model the parts its transport uses, calls the model and
 returns the raw answer with elapsed time and token usage. **Rule:** players never validate moves
 or touch game state; that is the game master's job.
 

@@ -66,15 +66,6 @@ MOVE_ONLY_ANSWER_FORMAT = """ANSWER FORMAT
 Answer with an object with one field: move (your move
 exactly as listed under LEGAL MOVES).
 """
-DECISION_SECTION = """DECISIONS
-
-This turn you choose one action:
-- move: you play one move from LEGAL MOVES. Only together with a move may you offer
-  a draw. If your opponent accepts it on their turn, the game ends in a draw.
-- resign: you give up and lose the game.
-- accept_draw: you accept the draw your opponent offered, and the game ends in a
-  draw. Allowed only while their offer is pending.
-"""
 QUESTIONS = Questions(
     move="Which move do you play?",
     piece="Which piece do you move? Each option lists its moves.",
@@ -82,9 +73,10 @@ QUESTIONS = Questions(
     offer_draw="Do you offer a draw together with your move?",
     options={
         "move": "You play a move",
-        "resign": "You give up and lose the game",
+        "resign": "You give up and lose the game; resign only in a hopeless position",
         "accept_draw": "You accept your opponent's draw offer, and the game ends in a draw",
-        "yes": "You offer your opponent a draw",
+        "yes": "You offer your opponent a draw; if they accept it on their turn, "
+        "the game ends in a draw",
         "no": "You do not offer a draw",
     },
 )
@@ -272,9 +264,6 @@ class ChessGame(Game[chess.Board]):
 
     def answer_format(self, ctx: PromptContext) -> str:
         return MOVE_ONLY_ANSWER_FORMAT if ctx.move_only else ANSWER_FORMAT
-
-    def decision_section(self, ctx: PromptContext) -> str:
-        return "" if ctx.move_only else DECISION_SECTION
 
     def rejection(self, rule: Rejection) -> str:
         match rule:
