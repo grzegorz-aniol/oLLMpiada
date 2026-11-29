@@ -22,6 +22,7 @@ from ollmpiada.games.bridge import (
 )
 from ollmpiada.games.chess_game import ChessGame
 from ollmpiada.players.base import TurnAnswer
+from ollmpiada.players.decision import decision_state
 from ollmpiada.players.llm import llm_message
 from ollmpiada.tui import LiveView
 from tests.fakes import PickingPlayer, ScriptedPlayer
@@ -369,7 +370,7 @@ def test_every_prompt_shows_exactly_the_cards_the_seat_to_play_may_know(seed):
         if state.played:
             known |= set(state.held(Seat.N))
         hidden = {card for other in Seat for card in state.held(other)} - known
-        text = prompt_of(state).text
+        text = decision_state(prompt_of(state))
         assert shown(text) == known, (seat, len(state.played))
         assert not shown(text) & hidden
 

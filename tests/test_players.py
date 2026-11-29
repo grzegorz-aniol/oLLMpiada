@@ -16,6 +16,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
+from ollmpiada.competition import sample_requests
 from ollmpiada.config import load_models
 from ollmpiada.game_master import GameResult, TurnBasedMaster
 from ollmpiada.games.base import Outcome, Prompt, Questions, Side, first_full_move
@@ -31,6 +32,7 @@ from ollmpiada.players.base import (
 )
 from ollmpiada.players.decision import DecisionPlayer
 from ollmpiada.players.llm import LLMPlayer, MoveAnswer, create_llm_player, llm_message
+from ollmpiada.registry import MASTERS
 from tests.fakes import Judged, ScriptedPlayer, unreadable
 
 # Wording no game uses, so a test sees that a player sends the game's words and adds none.
@@ -797,12 +799,52 @@ def test_decision_asks_chess_questions_in_the_chess_wording(models):
     assert by_piece["piece"] == "Which piece do you move? Each option lists its moves."
     assert by_piece["move_pawn_e2"] == "Which move do you play?"
     assert sent[0]["action"]["criteria"] == {
-        "move": "Make a move",
-        "resign": "Resign the game",
-        "accept_draw": "Accept the opponent's draw offer",
+        "move": "You play a move",
+        "resign": "You give up and lose the game",
+        "accept_draw": "You accept your opponent's draw offer, and the game ends in a draw",
     }
-    assert sent[0]["offer_draw"]["criteria"] == {"yes": "Offer a draw", "no": "Do not offer a draw"}
+    assert sent[0]["offer_draw"]["criteria"] == {
+        "yes": "You offer your opponent a draw",
+        "no": "You do not offer a draw",
+    }
     assert sent[0]["move"]["criteria"] == game.legal_moves(state)
+
+
+def state_sent(models, request):
+    """The `state` the decision player posts for `request`."""
+    sent = []
+    play(decision_player(models, answering({}, sent)), request)
+    return json.loads(sent[0].content)["state"]
+
+
+@pytest.mark.opening
+def test_decision_reads_what_each_chess_action_means_between_the_rules_and_the_position(models):
+    request = sample_requests(ChessGame())["later"]
+    rules, section, position = request.prompt.system, "DECISIONS\n\n", request.prompt.user
+    state = state_sent(models, request)
+    assert state.startswith(f"{rules}\n{section}") and state.endswith(f"\n\n{position}")
+    added = state.removeprefix(rules).removesuffix(position)
+    assert re.findall(r"^- (\w+): ", added, flags=re.MULTILINE) == list(get_args(Action))
+    assert "\n- resign: you give up and lose the game.\n" in added
+    assert "ANSWER FORMAT" not in state
+
+
+@pytest.mark.opening
+@pytest.mark.parametrize(
+    ("game", "turn"), [("chess", "opening"), ("bridge", "opening"), ("bridge", "later")]
+)
+def test_decision_reads_only_rules_and_position_in_a_move_only_turn(models, game, turn):
+    request = sample_requests(MASTERS[game].game)[turn]
+    assert request.move_only
+    assert state_sent(models, request) == f"{request.prompt.system}\n{request.prompt.user}"
+
+
+@pytest.mark.opening
+@pytest.mark.parametrize("game", list(MASTERS))
+@pytest.mark.parametrize("turn", ["opening", "later"])
+def test_an_llm_never_reads_the_decision_section(game, turn):
+    request = sample_requests(MASTERS[game].game)[turn]
+    assert "DECISIONS" not in llm_message(request.prompt)
 
 
 def test_decision_move_only_turn_asks_only_for_the_move(models):

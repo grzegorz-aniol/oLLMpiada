@@ -8,6 +8,7 @@ from collections.abc import Collection, Mapping
 import httpx
 
 from ollmpiada.config import Model, ModelSpec
+from ollmpiada.games.base import Prompt
 from ollmpiada.players.base import (
     PermanentError,
     TransportError,
@@ -22,6 +23,12 @@ log = logging.getLogger(__name__)
 WRAPPERS = ("answers", "results", "result", "output", "data", "predictions")
 CHOICE_FIELDS = ("choice", "value", "answer", "selected", "result")
 PIECE = "piece"
+
+
+def decision_state(prompt: Prompt) -> str:
+    """The text a decision player posts: rules, the game's decision section if it has one, then
+    the turn, each part ending with a newline and set apart by a blank line."""
+    return "\n".join(filter(None, (prompt.system, prompt.decision_section, prompt.user)))
 
 
 class DecisionPlayer:
@@ -42,7 +49,7 @@ class DecisionPlayer:
         """Asks one query; moves past `max_options` are asked per piece within it."""
         groups = _piece_groups(request, self._model.spec)
         questions = _questions(request, groups)
-        raw, body, elapsed_s = await self._ask(request.prompt.text, questions)
+        raw, body, elapsed_s = await self._ask(decision_state(request.prompt), questions)
         answer, format_error = None, None
         try:
             answer = _decide(_answers(body, set(questions)), questions, request, groups)

@@ -3,17 +3,17 @@
     "type": "choice",
     "instructions": "What do you do this turn?",
     "criteria": {
-      "move": "Make a move",
-      "resign": "Resign the game",
-      "accept_draw": "Accept the opponent's draw offer"
+      "move": "You play a move",
+      "resign": "You give up and lose the game",
+      "accept_draw": "You accept your opponent's draw offer, and the game ends in a draw"
     }
   },
   "offer_draw": {
     "type": "choice",
     "instructions": "Do you offer a draw together with your move?",
     "criteria": {
-      "yes": "Offer a draw",
-      "no": "Do not offer a draw"
+      "yes": "You offer your opponent a draw",
+      "no": "You do not offer a draw"
     }
   },
   "move": {

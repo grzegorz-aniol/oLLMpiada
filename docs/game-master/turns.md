@@ -37,8 +37,8 @@ each `--game` name to its master (`MASTERS`).
    (with the recent moves), legal moves, turn number and limit, a pending draw
    offer, and the reason the previous attempt was rejected (on a retry).
 2. Render the game's prompt from it, a system and a user part plus the game's
-   answer format and decision questions (see [prompts](prompts.md#prompts)), and
-   send it to the player through its adapter, which shows its model the parts its
+   answer format, decision section and questions (see
+   [prompts](prompts.md#prompts)), and send it to the player through its adapter, which shows its model the parts its
    transport uses.
 3. Validate the answer (see [validation](#validation-and-retries)). On rejection,
    repeat from step 1 with the reason.
