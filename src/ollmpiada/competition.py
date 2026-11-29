@@ -16,9 +16,10 @@ from ollmpiada.game_master import (
     Event,
     GameMaster,
     GameResult,
+    Proposal,
     TurnBasedMaster,
 )
-from ollmpiada.games.base import Game, Side, first_full_move
+from ollmpiada.games.base import Game, Judgement, Side, first_full_move
 from ollmpiada.players.base import Player, TransportError, TurnRequest, Usage
 from ollmpiada.players.llm import answer_type, llm_message
 
@@ -49,6 +50,22 @@ class PlayerStats:
     illegal_attempts: int = 0
     points: int | None = None
     """The sum of the player's side's `Outcome.points`; None until a game with points counts."""
+    draw_offers: int = 0
+    """Draw offers the player made: the sum of the accepted, declined and unanswered ones."""
+    draw_offers_accepted: int = 0
+    draw_offers_declined: int = 0
+    draw_offers_unanswered: int = 0
+    draw_offers_justified: int = 0
+    draw_offers_unjustified: int = 0
+    opponent_draw_offers_accepted: int = 0
+    """The opponent's draw offers this player accepted."""
+    opponent_draw_offers_accepted_justified: int = 0
+    opponent_draw_offers_accepted_unjustified: int = 0
+    opponent_draw_offers_declined: int = 0
+    resignations: int = 0
+    resignations_justified: int = 0
+    resignations_premature: int = 0
+    resignations_unjustified: int = 0
 
     @property
     def tokens_known(self) -> bool:
@@ -87,6 +104,30 @@ class PlayerStats:
             for attempt in turn.attempts:
                 self.add_call(attempt.elapsed_s, attempt.usage)
                 self.illegal_attempts += attempt.rejection is not None
+        for proposal in result.proposals:
+            self._add_proposal(proposal)
+
+    def _add_proposal(self, proposal: Proposal) -> None:
+        response = proposal.response
+        verdict = proposal.judgement and proposal.judgement.verdict
+        if proposal.player != self.name:
+            self.opponent_draw_offers_accepted += response == "accepted"
+            self.opponent_draw_offers_declined += response == "declined"
+            accepting = proposal.responder_judgement and proposal.responder_judgement.verdict
+            self.opponent_draw_offers_accepted_justified += accepting == "justified"
+            self.opponent_draw_offers_accepted_unjustified += accepting == "unjustified"
+        elif proposal.kind == "draw":
+            self.draw_offers += 1
+            self.draw_offers_accepted += response == "accepted"
+            self.draw_offers_declined += response == "declined"
+            self.draw_offers_unanswered += response == "unanswered"
+            self.draw_offers_justified += verdict == "justified"
+            self.draw_offers_unjustified += verdict == "unjustified"
+        else:
+            self.resignations += 1
+            self.resignations_justified += verdict == "justified"
+            self.resignations_premature += verdict == "premature"
+            self.resignations_unjustified += verdict == "unjustified"
 
     def add_call(self, elapsed_s: float, usage: Usage | None) -> None:
         """Count one answered turn request, accepted or rejected."""
@@ -120,13 +161,23 @@ class GameSummary:
     """What an adjudicated game was judged by (`Outcome.score`)."""
     points: tuple[int, int] | None = None
     """`Outcome.points`: what each side scored, in side order."""
+    proposals: tuple[Proposal, ...] | None = None
+    """`GameResult.proposals`; None when read from a file that does not record them."""
 
     @classmethod
     def of(cls, result: GameResult) -> GameSummary:
         moves = sum(turn.action == "move" for turn in result.turns)
-        outcome = result.outcome
+        outcome, proposals = result.outcome, tuple(result.proposals)
         if outcome is None:
-            return cls(result.number, result.players, None, "aborted", result.error or "", moves)
+            return cls(
+                result.number,
+                result.players,
+                None,
+                "aborted",
+                result.error or "",
+                moves,
+                proposals=proposals,
+            )
         winner, points = outcome.winner, outcome.points
         if points is None:
             scoreline = {Side.FIRST: "1-0", Side.SECOND: "0-1", None: "1/2-1/2"}[winner]
@@ -142,6 +193,7 @@ class GameSummary:
             moves,
             outcome.score,
             points,
+            proposals,
         )
 
 
@@ -348,8 +400,13 @@ class Competition:
             if result is None:
                 return
             self._record(result)
+            if asyncio.current_task().cancelling():
+                # Judging absorbs a cancellation to keep the game, so it is passed on here.
+                raise asyncio.CancelledError
             if result.outcome is None:
-                self.state.status, self.state.error = "aborted", result.error
+                self.state.error = result.error
+                if not self._stop_requested:
+                    self.state.status = "aborted"
                 return
             self._publish(CompetitionProgress(self.state))
 
@@ -419,11 +476,20 @@ def load_state(run_dir: Path) -> CompetitionState:
 
 
 def _load_summary(data: dict) -> GameSummary:
-    points = data.get("points")
+    points, proposals = data.get("points"), data.get("proposals")
     return GameSummary(
         **{
             **data,
             "players": tuple(data["players"]),
             "points": None if points is None else tuple(points),
+            "proposals": None if proposals is None else tuple(map(_load_proposal, proposals)),
         }
     )
+
+
+def _load_proposal(data: dict) -> Proposal:
+    judgements = {
+        name: None if data[name] is None else Judgement(**data[name])
+        for name in ("judgement", "responder_judgement")
+    }
+    return Proposal(**{**data, "side": Side(data["side"]), **judgements})

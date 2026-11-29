@@ -1,8 +1,9 @@
 import asyncio
+import threading
 
 import chess
 import pytest
-from chess.engine import Cp, EngineTerminatedError, Mate
+from chess.engine import Cp, EngineTerminatedError, Mate, MateGiven, Score
 
 from ollmpiada.game_master import (
     AnswerReceived,
@@ -10,9 +11,10 @@ from ollmpiada.game_master import (
     GameFinished,
     GameStarted,
     MoveMade,
+    Proposal,
     TurnBasedMaster,
 )
-from ollmpiada.games.base import OPENING_MOVES, Outcome, Side
+from ollmpiada.games.base import OPENING_MOVES, AdjudicationError, Judgement, Outcome, Side
 from ollmpiada.games.chess_game import ChessGame
 from ollmpiada.players.base import PermanentError, TransportError, TurnAnswer
 from tests.fakes import USAGE, Judged, MovesOnly, ScriptedPlayer, SeededStart, unreadable
@@ -147,8 +149,10 @@ class FailingEngine:
 
     def __init__(self, error: Exception) -> None:
         self.error = error
+        self.calls = 0
 
-    def analyse(self, board, limit):
+    def analyse(self, board, limit, *, game=None):
+        self.calls += 1
         raise self.error
 
 
@@ -157,10 +161,10 @@ class FailingEngine:
     [
         (
             EngineTerminatedError("engine process died unexpectedly"),
-            "Stockfish failed to adjudicate the game: engine process died unexpectedly",
+            "Stockfish failed to evaluate the position: engine process died unexpectedly",
         ),
         # What SimpleEngine raises when a hung engine outlasts the limit's time cap.
-        (TimeoutError(), "Stockfish stopped responding while adjudicating"),
+        (TimeoutError(), "Stockfish stopped responding while evaluating the position"),
     ],
 )
 def test_engine_failure_at_the_turn_limit_aborts_the_game_with_its_moves(error, message):
@@ -179,7 +183,9 @@ def test_no_adjudication_before_the_turn_limit():
     game = Judged(Cp(900))
     result, _, _ = run(["e4", RESIGN], ["e5"], game=game, max_turns=2)
     assert result.outcome == Outcome(Side.SECOND, "resignation")
-    assert not result.outcome.adjudicated and game.evaluated == []
+    assert not result.outcome.adjudicated
+    # The one evaluation judges the resignation.
+    assert len(game.evaluated) == 1
 
 
 def test_game_ending_on_the_board_at_the_turn_limit_is_not_adjudicated():
@@ -270,6 +276,300 @@ def test_permanent_error_aborts_the_game_at_once_without_retries(caplog):
     assert result.error == f"black-model: {error}"
     assert len(black.requests) == 1
     assert "retrying" not in caplog.text
+
+
+# --- draw offers and resignations ---
+
+ERROR = TransportError("down")
+
+
+class ByLastMove(ChessGame):
+    """Chess whose engine is replaced by one prepared score from White's view per last move."""
+
+    def __init__(self, fen: str = chess.STARTING_FEN, **scores: Score) -> None:
+        super().__init__()
+        self.fen = fen
+        self.scores = scores
+
+    def new_state(self, seed: int) -> chess.Board:
+        return chess.Board(self.fen)
+
+    def evaluate(self, state: chess.Board) -> Score:
+        return self.scores[state.peek().uci()]
+
+
+def draw(by, turn, response, judgement, responder_judgement=None):
+    names = {Side.FIRST: "white-model", Side.SECOND: "black-model"}
+    responder = None if response == "unanswered" else names[by.opponent]
+    return Proposal(
+        "draw", by, names[by], turn, response, responder, judgement, responder_judgement
+    )
+
+
+@pytest.mark.parametrize(
+    ("score", "offering", "accepting"),
+    [
+        (Cp(30), "justified", "justified"),
+        (Cp(199), "justified", "justified"),
+        (Cp(200), "unjustified", "justified"),
+        (Cp(-200), "justified", "unjustified"),
+        (Mate(5), "unjustified", "justified"),
+        (Mate(-5), "justified", "unjustified"),
+    ],
+)
+def test_an_accepted_draw_is_judged_for_both_sides_after_the_offering_move(
+    score, offering, accepting
+):
+    text = str(score) if score.is_mate() else f"{score} cp"
+    result, _, _ = run(["e4", offer("Nf3")], ["e5", ACCEPT], game=ByLastMove(g1f3=score))
+    assert result.outcome == Outcome(None, "draw agreed")
+    assert result.proposals == [
+        draw(Side.FIRST, 3, "accepted", Judgement(offering, text), Judgement(accepting, text))
+    ]
+    # The same from Black's view: Black offers and White accepts.
+    black = ByLastMove(e7e5=-score)
+    result, _, _ = run(["e4", ACCEPT], [offer("e5")], game=black)
+    (proposal,) = result.proposals
+    assert (proposal.side, proposal.player, proposal.responder) == (
+        Side.SECOND,
+        "black-model",
+        "white-model",
+    )
+    assert proposal.judgement.verdict == offering
+    assert proposal.responder_judgement.verdict == accepting
+
+
+@pytest.mark.parametrize(("score", "verdict"), [(Cp(199), "justified"), (Cp(200), "unjustified")])
+def test_a_declined_draw_offer_is_judged_for_the_offering_side_alone(score, verdict):
+    game = ByLastMove(f2f3=score)
+    result, _, _ = run([offer("f3"), "g4"], ["e5", "Qh4#"], game=game)
+    assert result.outcome == Outcome(Side.SECOND, "checkmate")
+    assert result.proposals == [draw(Side.FIRST, 1, "declined", Judgement(verdict, f"{score} cp"))]
+
+
+def test_a_counter_offer_declines_the_offer_and_is_one_of_its_own():
+    game = ByLastMove(e2e4=Cp(250), e7e5=Cp(-260))
+    result, _, _ = run([offer("e4"), ACCEPT], [offer("e5")], game=game)
+    unjustified = Judgement("unjustified", "-260 cp")
+    assert result.proposals == [
+        draw(Side.FIRST, 1, "declined", Judgement("unjustified", "+250 cp")),
+        draw(Side.SECOND, 2, "accepted", unjustified, Judgement("justified", "-260 cp")),
+    ]
+
+
+def test_every_draw_offer_of_a_game_is_judged_on_its_own_position():
+    game = ByLastMove(e2e4=Cp(10), g1f3=Cp(300), b8c6=Cp(40), f1c4=Cp(50))
+    result, _, _ = run(
+        [offer("e4"), offer("Nf3"), offer("Bc4")], ["e5", offer("Nc6"), ACCEPT], game=game
+    )
+    assert [(p.side, p.turn, p.response, p.judgement) for p in result.proposals] == [
+        (Side.FIRST, 1, "declined", Judgement("justified", "+10 cp")),
+        (Side.FIRST, 3, "declined", Judgement("unjustified", "+300 cp")),
+        (Side.SECOND, 4, "declined", Judgement("justified", "+40 cp")),
+        (Side.FIRST, 5, "accepted", Judgement("justified", "+50 cp")),
+    ]
+    assert [p.responder_judgement is None for p in result.proposals] == [True, True, True, False]
+
+
+SHUFFLE = (["Nf3", "Ng1"] * 2, ["Nf6", "Ng8", "Nf6"])
+
+
+@pytest.mark.parametrize(
+    ("white", "black", "game", "reason", "proposal"),
+    [
+        (
+            [offer("Qg7")],
+            [],
+            ByLastMove("7k/8/5K2/6Q1/8/8/8/8 w - - 0 1", g5g7=MateGiven),
+            "checkmate",
+            (Side.FIRST, 1, Judgement("unjustified", "#+0")),
+        ),
+        (
+            SHUFFLE[0],
+            [*SHUFFLE[1], offer("Ng8")],
+            ByLastMove(f6g8=Cp(-300)),
+            "threefold repetition",
+            (Side.SECOND, 8, Judgement("unjustified", "-300 cp")),
+        ),
+        (
+            [offer("e4")],
+            ["Ke2"] * 3,
+            ByLastMove(e2e4=Cp(300)),
+            "illegal answers",
+            (Side.FIRST, 1, Judgement("unjustified", "+300 cp")),
+        ),
+        (
+            ["e4", *[ERROR] * 3],
+            [offer("e5")],
+            ByLastMove(e7e5=Cp(-300)),
+            None,
+            (Side.SECOND, 2, Judgement("unjustified", "-300 cp")),
+        ),
+        (
+            [offer("e4")],
+            ["Ke2", *[ERROR] * 3],
+            ByLastMove(e2e4=Cp(300)),
+            None,
+            (Side.FIRST, 1, Judgement("unjustified", "+300 cp")),
+        ),
+    ],
+    ids=["mates", "threefold", "illegal-answers", "aborted", "aborted-after-a-rejection"],
+)
+def test_a_draw_offer_no_answer_follows_is_unanswered_and_judged(
+    white, black, game, reason, proposal
+):
+    side, turn, judgement = proposal
+    events = []
+    result, _, _ = run(white, black, game=game, events=events)
+    assert (result.outcome and result.outcome.reason) == reason
+    assert result.proposals == [draw(side, turn, "unanswered", judgement)]
+    assert [e for e in events if isinstance(e, GameFinished)] == [GameFinished(result)]
+
+
+def test_a_draw_offer_at_the_turn_limit_is_unanswered():
+    game = Judged(Cp(0), Cp(-300))  # the adjudication, then the judgement
+    result, _, _ = run(["e4"], [offer("e5")], game=game, max_turns=1)
+    assert result.outcome == Outcome(None, "adjudication", "0 cp")
+    unjustified = Judgement("unjustified", "-300 cp")
+    assert result.proposals == [draw(Side.SECOND, 2, "unanswered", unjustified)]
+
+
+def test_a_draw_offer_of_a_game_whose_adjudication_fails_is_unanswered():
+    game = Judged(AdjudicationError("engine died"), Cp(-300))
+    result, _, _ = run(["e4"], [offer("e5")], game=game, max_turns=1)
+    assert (result.outcome, result.error) == (None, "engine died")
+    unjustified = Judgement("unjustified", "-300 cp")
+    assert result.proposals == [draw(Side.SECOND, 2, "unanswered", unjustified)]
+
+
+def test_resigning_leaves_the_pending_draw_offer_unanswered():
+    result, _, _ = run([offer("e4")], [RESIGN], game=ByLastMove(e2e4=Cp(700)))
+    judgement = Judgement("justified", "+700 cp")
+    assert result.proposals == [
+        draw(Side.FIRST, 1, "unanswered", Judgement("unjustified", "+700 cp")),
+        Proposal("resignation", Side.SECOND, "black-model", 2, judgement=judgement),
+    ]
+
+
+def test_resignation_is_judged_in_the_final_position():
+    result, _, _ = run(["e4", RESIGN], ["e5"], game=ByLastMove(e7e5=Cp(-300)))
+    assert result.outcome == Outcome(Side.SECOND, "resignation")
+    judgement = Judgement("premature", "-300 cp")
+    assert result.proposals == [
+        Proposal("resignation", Side.FIRST, "white-model", 3, judgement=judgement)
+    ]
+
+
+def test_proposals_are_judged_once_play_is_over():
+    events = []
+
+    class Recording(ByLastMove):
+        def judge(self, state, side, kind):
+            assert state.peek().uci() == "f2f3"
+            events.append("judged")
+
+    run([offer("f3"), "g4"], ["e5", "Qh4#"], game=Recording(), events=events)
+    assert events[-2] == "judged" and isinstance(events[-1], GameFinished)
+    assert events.count("judged") == 1
+
+
+@pytest.mark.parametrize(
+    "rejected", [offer("Ke2"), ACCEPT, TurnAnswer(action="accept_draw", offer_draw=True)]
+)
+def test_a_rejected_answer_proposes_nothing(rejected):
+    result, _, _ = run([rejected, "f3", "g4"], ["e5", "Qh4#"])
+    assert result.turns[0].attempts[0].rejection
+    assert result.proposals == []
+
+
+@pytest.mark.opening
+@pytest.mark.parametrize("early", [RESIGN, offer("f3")], ids=["resign", "draw-offer"])
+def test_an_answer_rejected_in_the_opening_proposes_nothing(early):
+    result, _, _ = run([early, "f3", "g4"], ["e5", "Qh4#"])
+    assert result.proposals == []
+
+
+def test_a_draw_offer_beside_another_action_is_ignored():
+    resigning = TurnAnswer(action="resign", offer_draw=True)
+    result, _, _ = run([resigning], [])
+    assert [p.kind for p in result.proposals] == ["resignation"]
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (EngineTerminatedError("engine process died unexpectedly"), "process died"),
+        (TimeoutError(), "stopped responding"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("white", "black", "outcome", "kinds"),
+    [
+        (["e4", RESIGN], ["e5"], Outcome(Side.SECOND, "resignation"), ["resignation"]),
+        ([offer("e4")], [ACCEPT], Outcome(None, "draw agreed"), ["draw"]),
+        (
+            [offer("e4"), RESIGN],
+            [offer("e5")],
+            Outcome(Side.SECOND, "resignation"),
+            ["draw", "draw", "resignation"],
+        ),
+    ],
+    ids=["resignation", "draw", "several"],
+)
+def test_engine_failure_while_judging_keeps_the_result_and_warns_once(
+    white, black, outcome, kinds, error, message, caplog
+):
+    game = ChessGame()
+    game._engine = FailingEngine(error)
+    events = []
+    result, _, _ = run(white, black, game=game, events=events)
+    assert result.outcome == outcome and result.error is None
+    assert [p.kind for p in result.proposals] == kinds
+    assert all(p.judgement is None and p.responder_judgement is None for p in result.proposals)
+    assert game._engine.calls == 1
+    (record,) = caplog.records
+    assert record.levelname == "WARNING" and message in record.message
+    assert "game 3" in record.message
+    assert isinstance(events[-1], GameFinished) and events[-1].result is result
+
+
+def test_engine_failure_keeps_the_judgements_made_before_it():
+    game = Judged(Cp(40), AdjudicationError("engine died"))
+    result, _, _ = run([offer("e4"), RESIGN], [offer("e5")], game=game)
+    assert [p.judgement for p in result.proposals] == [Judgement("justified", "+40 cp"), None, None]
+    assert [p.response for p in result.proposals] == ["declined", "unanswered", None]
+    assert len(game.evaluated) == 2
+
+
+def test_engine_failure_while_judging_an_aborted_game_keeps_its_error():
+    game = Judged(AdjudicationError("engine died"))
+    result, _, _ = run([offer("e4")], [ERROR] * 3, game=game)
+    assert (result.outcome, result.error) == (None, "black-model: down")
+    assert result.proposals == [draw(Side.FIRST, 1, "unanswered", None)]
+
+
+class Resignable(MovesOnly):
+    """A game that allows every answer and does not say how to judge a proposal."""
+
+    def move_only(self, turn: int) -> bool:
+        return False
+
+
+def test_a_proposal_is_judged_off_the_event_loop_thread():
+    threads = []
+
+    class Recording(Resignable):
+        def judge(self, state, side, kind):
+            threads.append(threading.current_thread())
+
+    run([RESIGN], [], game=Recording())
+    assert len(threads) == 1 and threads[0] is not threading.current_thread()
+
+
+def test_a_game_that_judges_nothing_lists_its_proposals_unjudged(caplog):
+    result, _, _ = run([RESIGN], [], game=Resignable())
+    assert result.proposals == [Proposal("resignation", Side.FIRST, "white-model", 1)]
+    assert caplog.records == []
 
 
 # --- events and records ---

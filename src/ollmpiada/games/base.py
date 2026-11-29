@@ -7,10 +7,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from string import Template
+from typing import Literal
 
 from rich.console import RenderableType
 
 from ollmpiada.config import Settings
+
+ProposalKind = Literal["draw", "resignation"]
+Verdict = Literal["justified", "premature", "unjustified"]
 
 ADJUDICATION = "adjudication"
 EVENT = "oLLMpiada"
@@ -70,6 +74,16 @@ class Outcome:
         return self.reason == ADJUDICATION
 
 
+@dataclass(frozen=True)
+class Judgement:
+    """Whether a draw offer, its acceptance or a resignation was justified for the side that
+    made it."""
+
+    verdict: Verdict
+    score: str
+    """The evaluation it was judged by, in the format and view of `Outcome.score`."""
+
+
 class Rejection(StrEnum):
     """A referee rule an answer breaks; the game words it (`Game.rejection`)."""
 
@@ -90,7 +104,8 @@ class GameSetupError(Exception):
 
 
 class AdjudicationError(Exception):
-    """The game cannot judge a position at the turn limit; the game master aborts the game."""
+    """The game cannot judge a position. At the turn limit the game master aborts the game;
+    otherwise its proposals stay unjudged."""
 
 
 @dataclass(frozen=True)
@@ -204,6 +219,16 @@ class Game[S](ABC):
         """
         raise AdjudicationError(f"{self.name} has no way to adjudicate a game")
 
+    def judge(self, state: S, side: Side, kind: ProposalKind) -> Judgement | None:
+        """Whether it was justified for `side` to propose `kind` in `state`, or to accept a draw
+        there; `side` need not be the one to move and the game may be over. None, the default,
+        in a game that does not judge proposals.
+
+        Raises:
+            AdjudicationError: What judges the position failed.
+        """
+        return None
+
     def move_only(self, turn: int) -> bool:
         """A side's `turn` (its move number) allows only a move: no resignation and no draw
         offer. The default is the opening (`in_opening`)."""
@@ -231,7 +256,7 @@ class Game[S](ABC):
 
     @contextmanager
     def session(self, settings: Settings) -> Iterator[None]:
-        """Hold what `adjudicate` needs (for chess the engine) for one competition.
+        """Hold what `adjudicate` and `judge` need (for chess the engine) for one competition.
 
         Raises:
             GameSetupError: It cannot be started.

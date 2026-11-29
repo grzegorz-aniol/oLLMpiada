@@ -18,11 +18,14 @@ from ollmpiada.games.base import (
     Game,
     GameSetupError,
     IllegalMove,
+    Judgement,
     Outcome,
     PromptContext,
+    ProposalKind,
     Questions,
     Rejection,
     Side,
+    Verdict,
     first_full_move,
     strip_answer,
 )
@@ -51,6 +54,9 @@ SPLIT_SQUARES = re.compile(r"^([a-h][1-8])[\s-]+(?=[a-h][1-8])", re.IGNORECASE)
 # in pawns. A forced mate counts as MATE_CP, beyond any material lead.
 ADJUDICATION_WIN_CP = 500
 MATE_CP = 100_000
+# A lead this large, in centipawns, is too clear to offer or accept a draw with, and as a
+# deficit it makes a resignation premature instead of unjustified.
+CLEAR_LEAD_CP = 200
 # Far deeper than telling a 5-pawn lead needs, and well under a second per position. The
 # time cap is a safety net: only a limit with a time makes SimpleEngine give up on a hung
 # engine, after that time plus its 10 s communication timeout.
@@ -84,6 +90,10 @@ QUESTIONS = Questions(
 
 def _side(color: chess.Color) -> Side:
     return Side.FIRST if color == chess.WHITE else Side.SECOND
+
+
+def _score_text(score: chess.engine.Score) -> str:
+    return str(score) if score.is_mate() else f"{score} cp"
 
 
 def _loose(move_text: str) -> str:
@@ -202,8 +212,25 @@ class ChessGame(Game[chess.Board]):
             winner = Side.FIRST
         elif lead <= -ADJUDICATION_WIN_CP:
             winner = Side.SECOND
-        text = str(score) if score.is_mate() else f"{score} cp"
-        return Outcome(winner, ADJUDICATION, text)
+        return Outcome(winner, ADJUDICATION, _score_text(score))
+
+    def judge(self, state: chess.Board, side: Side, kind: ProposalKind) -> Judgement:
+        """A draw is justified unless `side` is clearly ahead, a resignation only when it is
+        far enough behind to lose an adjudication."""
+        score = self.evaluate(state)
+        lead = score.score(mate_score=MATE_CP)
+        if side is Side.SECOND:
+            lead = -lead
+        verdict: Verdict
+        if kind == "draw":
+            verdict = "unjustified" if lead >= CLEAR_LEAD_CP else "justified"
+        elif lead <= -ADJUDICATION_WIN_CP:
+            verdict = "justified"
+        elif lead <= -CLEAR_LEAD_CP:
+            verdict = "premature"
+        else:
+            verdict = "unjustified"
+        return Judgement(verdict, _score_text(score))
 
     def move_mark(self, state: chess.Board) -> str | None:
         """The move number before White's move: `(1) e4 e5 (2) Nf3`."""
@@ -212,13 +239,18 @@ class ChessGame(Game[chess.Board]):
     def evaluate(self, state: chess.Board) -> chess.engine.Score:
         """The engine's score of the position from White's view."""
         if self._engine is None:
-            raise RuntimeError("chess adjudication needs the engine; play inside session()")
+            raise RuntimeError("evaluating needs the engine; play inside session()")
         try:
-            return self._engine.analyse(state, ADJUDICATION_LIMIT)["score"].white()
+            # A game of its own clears the engine's hash, so a score depends on the position and
+            # the moves that led to it, not on what was evaluated before it.
+            info = self._engine.analyse(state, ADJUDICATION_LIMIT, game=object())
+            return info["score"].white()
         except chess.engine.EngineError as e:  # includes the engine process dying
-            raise AdjudicationError(f"Stockfish failed to adjudicate the game: {e}") from e
+            raise AdjudicationError(f"Stockfish failed to evaluate the position: {e}") from e
         except TimeoutError as e:
-            raise AdjudicationError("Stockfish stopped responding while adjudicating") from e
+            raise AdjudicationError(
+                "Stockfish stopped responding while evaluating the position"
+            ) from e
 
     @contextmanager
     def session(self, settings: Settings) -> Iterator[None]:
@@ -228,9 +260,9 @@ class ChessGame(Game[chess.Board]):
         # TimeoutError: the program started but never finished the UCI handshake.
         except (OSError, chess.engine.EngineError, TimeoutError) as e:
             raise GameSetupError(
-                f"chess needs Stockfish to adjudicate games at the turn limit, and "
-                f"{settings.stockfish!r} did not start ({e}). Install Stockfish or set "
-                "OLLMPIADA_STOCKFISH to its path."
+                f"chess needs Stockfish to adjudicate games at the turn limit and to judge draw "
+                f"offers and resignations, and {settings.stockfish!r} did not start ({e}). "
+                "Install Stockfish or set OLLMPIADA_STOCKFISH to its path."
             ) from e
         self._engine = engine
         try:

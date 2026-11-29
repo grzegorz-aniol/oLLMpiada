@@ -63,7 +63,9 @@ The rules of refereeing, prompting and scoring are owned by
 - Polished UX: the UI is simple and clean, nothing more.
 - Engines or humans as players, in any game. A player is always a configured
   model. Stockfish only referees chess: it judges the final position of a game
-  that reaches the turn limit (see [end of game](game-master/results.md#end-of-game)).
+  that reaches the turn limit (see [end of game](game-master/results.md#end-of-game)), and
+  it records whether each draw offer and resignation was justified (see
+  [draw offers and resignations](game-master/results.md#draw-offers-and-resignations)).
 
 ## Stack
 
@@ -75,7 +77,8 @@ The rules of refereeing, prompting and scoring are owned by
   a chat API.
 - **chess** (python-chess) - move generation, validation, end-of-game detection,
   PGN export and the UCI client that talks to Stockfish.
-- **Stockfish** (installed separately) - judges positions at the turn limit.
+- **Stockfish** (installed separately) - judges positions at the turn limit and
+  draw offers and resignations.
 - **Rich** - the terminal UI: a live-updating view with tables and a colored board.
 - **argparse** (standard library) - command-line subcommands and flags.
 - **python-dotenv** - loads provider tokens from `.env` at startup.

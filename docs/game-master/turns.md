@@ -46,6 +46,9 @@ each `--game` name to its master (`MASTERS`).
 5. Check the end of the game (see [end of game](results.md#end-of-game)); otherwise switch
    sides.
 
+Once the game is over or aborted, its
+[draw offers and resignations](results.md#draw-offers-and-resignations) are judged.
+
 `TurnBasedMaster.play` in `game_master.py` runs this loop and publishes `GameStarted`,
 `AnswerReceived`, `MoveMade`, `AnswerRejected` and `GameFinished` events to a
 callback. `AnswerReceived` comes for every answered turn request, before
@@ -55,8 +58,9 @@ and tokens while it runs, resignations and rejected answers included. Its
 and one `Turn` per answered turn with every attempt's raw answer, time, tokens and
 rejection reason (a [forced opening move](#opening) is a `Turn` with no attempts);
 an aborted game keeps the attempts of its unfinished turn as
-an `aborted` turn. A retry's prompt quotes the rejected answer (up to 300
-characters) and the reason.
+an `aborted` turn. It also lists the game's
+[draw offers and resignations](results.md#draw-offers-and-resignations). A retry's
+prompt quotes the rejected answer (up to 300 characters) and the reason.
 
 - **Rule:** a request is one answered turn request, the unit of `Attempt`,
   `AnswerReceived` and the live view's request count. A decision player answers a

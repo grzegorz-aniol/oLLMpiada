@@ -6,7 +6,7 @@ import re
 import pytest
 from rich.console import Console
 
-from ollmpiada.competition import Competition, CompetitionSetupError, prompt_version
+from ollmpiada.competition import Competition, CompetitionSetupError, load_state, prompt_version
 from ollmpiada.game_master import GameStarted, TurnBasedMaster
 from ollmpiada.games.base import SAMPLE_SEED, IllegalMove, Outcome, Rejection, Side
 from ollmpiada.games.bridge import (
@@ -631,6 +631,10 @@ def test_a_duplicate_pair_plays_one_deal_at_two_tables_and_scores_the_trick_diff
     stats_a, stats_b = state.stats["model-a"], state.stats["model-b"]
     assert (stats_a.points, stats_b.points) == (t1 + (13 - t2), (13 - t1) + t2)
     assert stats_a.points - stats_b.points == 2 * (t1 - t2)
+    # Every bridge turn is move-only, so nobody resigns or offers a draw.
+    assert [r.proposals for r in state.results] == [(), ()]
+    assert (stats_a.draw_offers, stats_a.resignations) == (0, 0)
+    assert load_state(competition.run_dir) == state
 
     run_dir = competition.run_dir
     first, second = ((run_dir / f"game-00{n}.pbn").read_text() for n in (1, 2))

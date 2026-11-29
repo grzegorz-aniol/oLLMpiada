@@ -2,7 +2,11 @@ import copy
 import json
 from pathlib import Path
 
+import chess
 import pytest
+from chess.engine import Cp, Score
+
+from ollmpiada.games.chess_game import ChessGame
 
 MODELS = {
     "providers": [
@@ -61,3 +65,16 @@ def no_opening(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) 
     of the opening rule itself are marked `opening`."""
     if request.node.get_closest_marker("opening") is None:
         monkeypatch.setattr("ollmpiada.games.base.OPENING_MOVES", 0)
+
+
+@pytest.fixture(autouse=True)
+def no_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Score every position 0 in a chess game without an engine, so a script can resign or
+    offer a draw, which the game judges. It also covers an adjudication a script did not plan;
+    a test that sets an engine uses that one."""
+    evaluate = ChessGame.evaluate
+
+    def evaluate_or_level(self: ChessGame, state: chess.Board) -> Score:
+        return Cp(0) if self._engine is None else evaluate(self, state)
+
+    monkeypatch.setattr(ChessGame, "evaluate", evaluate_or_level)

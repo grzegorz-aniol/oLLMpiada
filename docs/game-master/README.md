@@ -13,7 +13,8 @@ own rules. The game master is the referee: models only propose; it decides.
 - [Turns and retries](turns.md) - game master interface, turn loop, side alternation,
   opening, validation.
 - [Prompts and answer formats](prompts.md) - each game's prompt, LLM and decision formats.
-- [End of game and statistics](results.md) - end conditions, adjudication, statistics.
+- [End of game and statistics](results.md) - end conditions, adjudication, draw offers and
+  resignations, statistics.
 - [Bridge](bridge.md) - contract rule, seats, card play, result, parsing, PBN record.
 
 ## Game abstraction
@@ -34,12 +35,13 @@ master, players and UI never import chess directly:
 | `turn_limit` | Whether the game has a turn limit (`--max-turns`) and is adjudicated at it; `True` in the base class and for chess (see [end of game](results.md#end-of-game)) |
 | `duplicate` | Whether the game compares the players over duplicate pairs, each start played once from each side, so a competition plays an even number of games (see [sides alternate](turns.md#turn-loop)); `False` in the base class and for chess, `True` for bridge |
 | `adjudicate(state)` | The result of a game still running at the turn limit: winner or draw with reason `adjudication` and the `score` it was judged by; raises `AdjudicationError` when it cannot judge. The base class always raises; chess asks Stockfish (see [end of game](results.md#end-of-game)) |
+| `judge(state, side, kind)` | Whether it was justified for `side` to make a proposal (`draw` or `resignation`) in `state`, or to accept a draw there: a `Judgement` with a verdict and the score it was judged by; raises `AdjudicationError` when it cannot judge. The base class returns `None` (not judged); chess asks Stockfish (see [draw offers and resignations](results.md#draw-offers-and-resignations)) |
 | `move_only(turn)` | Whether a side's `turn` (its move number) allows only a move, with no resignation and no draw offer; the base class returns the [opening](turns.md#opening) rule, which chess keeps |
 | `rejection(rule)` | The reason the game master gives a model whose answer breaks a referee rule (`Rejection`: a resignation or draw offer in a move-only turn, accepting a draw no one offered, the action `move` without a move), in the game's words (see [prompts](prompts.md#prompts)) |
 | `forfeit(state, side, reason)` | The result when `side` stops answering, by resignation or illegal answers; the base class returns a win for the opponent, which chess keeps |
 | `move_mark(state)` | The label the live view's move list prints before the move made in `state`, or `None`; the base class returns `None`, chess the move number before White's move (`(2)`), bridge the trick number and its leader before each lead (`T3 W:`) |
 | `progress(state, turn)` | Where the game stands after `turn` moves, for the live view's [status line](../architecture.md#cli-and-terminal-ui); the base class counts moves per side (`move 24`), which assumes the sides alternate and chess keeps; bridge, whose four seats do not alternate as two sides, names the trick its board header shows (`trick 12 of 13`). **Decision:** kept apart from `move_mark`: in one state they can name different numbers (after the fourth card of trick 1 the board still shows trick 1 while the next lead is marked `T2`) and print different text |
-| `session(settings)` | Context manager holding what `adjudicate` needs for one competition (for chess the Stockfish engine); raises `GameSetupError` when that cannot start. The base class holds nothing |
+| `session(settings)` | Context manager holding what `adjudicate` and `judge` need for one competition (for chess the Stockfish engine); raises `GameSetupError` when that cannot start. The base class holds nothing |
 | `describe(state)` | Position text for the prompt (board, recent moves, facts the rules need); with hidden information (bridge), only what the side to move may know (see [prompts](prompts.md#prompts)) |
 | `side_names` | Display names of the two sides (for chess `White`, `Black`), used in tables and summaries |
 | `render(state)` | Board for the terminal UI, as a Rich renderable |

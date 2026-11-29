@@ -3,10 +3,12 @@ import json
 import logging
 import os
 import signal
+import threading
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 
 import pytest
+from chess.engine import Cp
 
 from ollmpiada import cli
 from ollmpiada.cli import main
@@ -342,6 +344,41 @@ def test_ctrl_c_stops_the_experiment_after_the_competition_in_progress(
     assert len(competitions) == 1
     [run] = (folder / "runs").iterdir()
     assert json.loads((run / "competition.json").read_text())["status"] == "stopped"
+
+
+def test_ctrl_c_while_an_aborted_game_is_judged_ends_the_experiment(
+    root, played, monkeypatch, capsys
+):
+    competitions, _ = played
+    folder = write_experiment(root, competitions=[{"players": ["L", "B"]}, {"players": ["B", "L"]}])
+    play, stop = ScriptedPlayer.play, Competition.stop
+    stopped = threading.Event()
+
+    async def offer_a_draw_and_fail(self, request):
+        if len(self.requests) == 1:
+            if self.name == "basal-mini":
+                raise TransportError("connection refused")
+            self.script = [TurnAnswer(action="move", move="e4", offer_draw=True)]
+        return await play(self, request)
+
+    def note_stop(self):
+        stop(self)
+        stopped.set()
+
+    def press_ctrl_c_while_judging(self, state):
+        os.kill(os.getpid(), signal.SIGINT)
+        assert stopped.wait(10)
+        return Cp(0)
+
+    monkeypatch.setattr(ScriptedPlayer, "play", offer_a_draw_and_fail)
+    monkeypatch.setattr(Competition, "stop", note_stop)
+    monkeypatch.setattr(ChessGame, "evaluate", press_ctrl_c_while_judging)
+    assert main(["experiment", "run", "exp"]) == 1
+    assert "Competition 2 of 2" not in capsys.readouterr().out
+    assert len(competitions) == 1
+    [run] = (folder / "runs").iterdir()
+    saved = json.loads((run / "competition.json").read_text())
+    assert (saved["status"], saved["error"]) == ("stopped", "basal-mini: connection refused")
 
 
 # --- servers ---

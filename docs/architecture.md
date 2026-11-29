@@ -48,7 +48,8 @@ Games are registered by name in `registry.py` (`MASTERS`), each wrapped in its g
 master; `--game` picks one.
 
 A game module is self-contained: rules, prompt, terminal board, side names, game
-record and turn-limit adjudication (for chess through Stockfish) all live in it.
+record, turn-limit adjudication and the judging of draw offers and resignations (for
+chess both through Stockfish) all live in it.
 The rest of the app reaches a game only through the interface and the registry;
 what adding a game may touch is ruled in
 [game abstraction](game-master/README.md#game-abstraction).
@@ -95,12 +96,14 @@ request (the CLI sends one on Ctrl+C).
 `Competition` in `competition.py` takes a game master, warms the players up
 through its `warm_up`, then plays the games in order through its `play`. Each step runs as an asyncio
 task, so `stop()` (Ctrl+C) cancels the warm-up or the game in progress, which is
-discarded: not listed, not saved, not counted. It publishes the game
-master's events plus `CompetitionProgress` (when the warm-up starts, when the
+discarded: not listed, not saved, not counted (a game whose play is over and that is
+only being [judged](game-master/results.md#draw-offers-and-resignations) is kept). It
+publishes the game master's events plus `CompetitionProgress` (when the warm-up starts, when the
 games start and after every counted game) and `CompetitionFinished`; both carry
 the live `CompetitionState` (results, per-player `PlayerStats`, status
 `warming up`, `running`, `finished`, `aborted` or `stopped`, which the live view's
-status line shows). An aborted game ends the competition.
+status line shows). An aborted game ends the competition as `aborted`, or as `stopped`
+(with the game's error) when a stop was requested meanwhile.
 
 Results go to `<runs dir>/<YYYYmmdd-HHMMSS>_<a>_vs_<b>/`, where the runs dir is
 `OLLMPIADA_RUNS_DIR` (default `.local/runs`, see
@@ -114,7 +117,8 @@ progress:
   game without a turn limit, `seed`), the
   `CompetitionState` fields (per-player `stats` with the adjudicated counters and,
   in a game with points, `points` from
-  [statistics](game-master/results.md#statistics)), and `prompt_version`, defined in
+  [statistics](game-master/results.md#statistics), and each game's result with its
+  `proposals`), and `prompt_version`, defined in
   [prompts](game-master/prompts.md#prompts).
 - `game-NNN.<ext>` - the game's record, written for aborted games too. For chess
   it is `.pgn`: PGN with the result, a `Termination` header holding the reason, and
@@ -124,7 +128,9 @@ progress:
 - `game-NNN.json` - result, reason, `score` (the evaluation an
   [adjudicated](game-master/results.md#end-of-game) game was judged by, such as
   `"+612 cp"`; `null` otherwise), `points` (in side order, only in a game with
-  [points](game-master/results.md#statistics)), side names and every turn with its attempts
+  [points](game-master/results.md#statistics)), `proposals` (its
+  [draw offers and resignations](game-master/results.md#draw-offers-and-resignations),
+  an empty list without any), side names and every turn with its attempts
   (raw answer, time, tokens, rejection reason; an empty list for a
   [forced opening move](game-master/turns.md#opening)).
 
@@ -213,9 +219,9 @@ same tables.
   wrap, and the last line names the run folder. The exit
   code is 0 when the competition finished and non-zero when it was aborted or
   stopped.
-- Ctrl+C stops the competition: the game in progress is discarded (not listed or
-  counted), finished games stay saved, and the competition status becomes
-  `stopped`.
+- Ctrl+C [stops the competition](#competition-runner): the game in progress is
+  discarded (not listed or counted), finished games stay saved, and the competition
+  status becomes `stopped`.
 
 ## Code map
 

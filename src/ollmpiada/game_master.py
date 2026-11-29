@@ -4,16 +4,18 @@ turn-based `Game` between two players and publishes what happens."""
 import asyncio
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import Protocol
+from dataclasses import dataclass, field, replace
+from typing import Literal, Protocol
 
 from ollmpiada.games.base import (
     SAMPLE_SEED,
     AdjudicationError,
     Game,
     IllegalMove,
+    Judgement,
     Outcome,
     PromptContext,
+    ProposalKind,
     Rejection,
     Side,
 )
@@ -53,6 +55,26 @@ class Turn:
     attempts: list[Attempt]
 
 
+@dataclass(frozen=True)
+class Proposal:
+    """A draw offer or a resignation, from an accepted answer."""
+
+    kind: ProposalKind
+    side: Side
+    player: str
+    turn: int
+    """The place of the turn that made it in the game's `turns`, from 1."""
+    response: Literal["accepted", "declined", "unanswered"] | None = None
+    """What became of a draw offer; None for a resignation."""
+    responder: str | None = None
+    """The player who accepted or declined a draw offer."""
+    judgement: Judgement | None = None
+    """Whether the proposal was justified for the side that made it; None when the game does
+    not judge it or could not."""
+    responder_judgement: Judgement | None = None
+    """The same for the side that accepted a draw offer; None for any other proposal."""
+
+
 @dataclass
 class GameResult:
     number: int
@@ -63,6 +85,7 @@ class GameResult:
     error: str | None = None
     turns: list[Turn] = field(default_factory=list)
     state: object = None
+    proposals: list[Proposal] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -173,11 +196,31 @@ class TurnBasedMaster[S]:
         backoff_s: tuple[float, ...] = TRANSPORT_BACKOFF_S,
     ) -> GameResult:
         """Play one game from `game.new_state(seed)`; `players` are in side order."""
-        game = self.game
         names = (players[0].name, players[1].name)
-        state = game.new_state(seed)
+        state = self.game.new_state(seed)
         result = GameResult(number, names, state=state)
         publish(GameStarted(number, names, state))
+        positions = await self._play_turns(
+            result, state, players, max_turns=max_turns, publish=publish, backoff_s=backoff_s
+        )
+        await self._judge(result, positions)
+        publish(GameFinished(result))
+        return result
+
+    async def _play_turns(
+        self,
+        result: GameResult,
+        state: S,
+        players: tuple[Player, Player],
+        *,
+        max_turns: int | None,
+        publish: Callable[[Event], None],
+        backoff_s: tuple[float, ...],
+    ) -> list[S]:
+        """Play from `state` to the end of the game, or until it is aborted, filling `result`;
+        returns the position each of its proposals is judged on."""
+        game, number = self.game, result.number
+        positions: list[S] = []
         moves_made = {Side.FIRST: 0, Side.SECOND: 0}
         draw_offer_by: Side | None = None
 
@@ -211,8 +254,7 @@ class TurnBasedMaster[S]:
                         result.turns.append(Turn(side, player.name, "aborted", None, attempts))
                     result.error = f"{player.name}: {e}"
                     result.state = state
-                    publish(GameFinished(result))
-                    return result
+                    return positions
                 publish(
                     AnswerReceived(number, side, player.name, response.elapsed_s, response.usage)
                 )
@@ -239,10 +281,17 @@ class TurnBasedMaster[S]:
             if answer.action == "resign":
                 result.turns.append(Turn(side, player.name, "resign", None, attempts))
                 result.outcome = game.forfeit(state, side, "resignation")
+                result.proposals.append(
+                    Proposal("resignation", side, player.name, len(result.turns))
+                )
+                positions.append(state)
                 break
             if answer.action == "accept_draw":
                 result.turns.append(Turn(side, player.name, "accept_draw", None, attempts))
                 result.outcome = Outcome(None, "draw agreed")
+                result.proposals[-1] = replace(
+                    result.proposals[-1], response="accepted", responder=player.name
+                )
                 break
 
             assert move_id is not None
@@ -251,6 +300,15 @@ class TurnBasedMaster[S]:
             moves_made[side] += 1
             draw_offer_by = side if answer.offer_draw else None
             result.turns.append(Turn(side, player.name, "move", label, attempts))
+            if draw_offered:
+                result.proposals[-1] = replace(
+                    result.proposals[-1], response="declined", responder=player.name
+                )
+            if answer.offer_draw:
+                result.proposals.append(
+                    Proposal("draw", side, player.name, len(result.turns), "unanswered")
+                )
+                positions.append(state)
             publish(MoveMade(number, side, player.name, label, state, answer.offer_draw))
             result.outcome = game.outcome(state)
             if (
@@ -268,8 +326,7 @@ class TurnBasedMaster[S]:
                     break
 
         result.state = state
-        publish(GameFinished(result))
-        return result
+        return positions
 
     def start_request(
         self,
@@ -295,6 +352,30 @@ class TurnBasedMaster[S]:
             ctx.draw_offered,
             self.game.move_groups(state),
             ctx.move_only,
+        )
+
+    async def _judge(self, result: GameResult, positions: list[S]) -> None:
+        """Fill in the judgements of a game that is over. The result does not depend on them,
+        so a failure or a cancellation leaves the remaining ones out and keeps the game."""
+        try:
+            for i, position in enumerate(positions):
+                # In a worker thread for the same reason as `adjudicate`.
+                result.proposals[i] = await asyncio.to_thread(
+                    self._judged, result.proposals[i], position
+                )
+        except AdjudicationError as e:
+            log.warning("game %d: not every proposal is judged: %s", result.number, e)
+        except asyncio.CancelledError:
+            log.warning("game %d: not every proposal is judged: cancelled", result.number)
+
+    def _judged(self, proposal: Proposal, position: S) -> Proposal:
+        judge, side = self.game.judge, proposal.side
+        return replace(
+            proposal,
+            judgement=judge(position, side, proposal.kind),
+            responder_judgement=(
+                judge(position, side.opponent, "draw") if proposal.response == "accepted" else None
+            ),
         )
 
     async def warm_up(

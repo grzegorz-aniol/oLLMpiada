@@ -1,6 +1,7 @@
 import asyncio
 import dataclasses
 import json
+import threading
 
 import pytest
 from chess.engine import Cp, Mate
@@ -10,23 +11,27 @@ from ollmpiada.competition import (
     CompetitionFinished,
     CompetitionProgress,
     CompetitionSetupError,
+    GameSummary,
     load_state,
     prompt_version,
 )
 from ollmpiada.game_master import (
     AnswerReceived,
+    GameFinished,
     GameResult,
     GameStarted,
     MoveMade,
+    Proposal,
     TurnBasedMaster,
 )
-from ollmpiada.games.base import Outcome, Side
+from ollmpiada.games.base import AdjudicationError, Judgement, Outcome, Side
 from ollmpiada.games.chess_game import ChessGame
 from ollmpiada.players.base import TransportError, TurnAnswer, TurnResponse, Usage
 from ollmpiada.players.llm import MoveAnswer, answer_type
 from tests.fakes import WARM_UP, Judged, MovesOnly, ScriptedPlayer, SeededStart
 
 RESIGN = TurnAnswer(action="resign")
+ACCEPT = TurnAnswer(action="accept_draw")
 
 
 def compete(a_script, b_script, tmp_path, **kwargs):
@@ -121,7 +126,8 @@ def test_results_are_saved_after_every_game(tmp_path):
 def test_adjudicated_results_are_counted_apart_from_results_on_the_board(tmp_path):
     # One move per side: a wins game 1 as White (+6 pawns) and game 2 as Black (mated
     # White), game 3 is under the threshold; in game 4 b resigns as White on the board.
-    game = Judged(Cp(600), Mate(-2), Cp(120))
+    # The fourth score judges that resignation.
+    game = Judged(Cp(600), Mate(-2), Cp(120), Cp(0))
     state, competition, _ = compete(
         ["e4", "e5", "e4"], ["e5", "e4", "e5", RESIGN], tmp_path, games=4, game=game, max_turns=1
     )
@@ -516,3 +522,306 @@ def test_points_are_summed_per_player_over_its_side_across_swapped_games(tmp_pat
     assert saved["stats"]["model-a"]["points"] == 15 and saved["results"][1]["points"] == [7, 6]
     assert read_json(competition.run_dir / "game-002.json")["points"] == [7, 6]
     assert load_state(competition.run_dir) == state
+
+
+# --- draw offers and resignations ---
+
+PROPOSAL_STATS = (
+    "draw_offers",
+    "draw_offers_accepted",
+    "draw_offers_declined",
+    "draw_offers_unanswered",
+    "draw_offers_justified",
+    "draw_offers_unjustified",
+    "opponent_draw_offers_accepted",
+    "opponent_draw_offers_accepted_justified",
+    "opponent_draw_offers_accepted_unjustified",
+    "opponent_draw_offers_declined",
+    "resignations",
+    "resignations_justified",
+    "resignations_premature",
+    "resignations_unjustified",
+)
+
+
+def offer(move):
+    return TurnAnswer(action="move", move=move, offer_draw=True)
+
+
+def proposal_stats(stats):
+    """The proposal counters that are not 0."""
+    return {name: getattr(stats, name) for name in PROPOSAL_STATS if getattr(stats, name)}
+
+
+def test_proposals_are_counted_for_both_players_over_every_counted_game(tmp_path):
+    # a plays White in games 1, 3 and 5 and Black in games 2, 4 and 6.
+    a_script = [
+        *(offer("e4"), offer("Nf3")),  # 1: b declines, then accepts a's second offer.
+        ACCEPT,  # 2: b's offer, which a clear lead makes unjustified.
+        RESIGN,  # 3: level.
+        RESIGN,  # 4: 2 pawns behind.
+        *("e4", RESIGN),  # 5: lost, with b's counter-offer pending.
+        "e5",  # 6: declines b's offer; b resigns.
+    ]
+    b_script = ["e5", ACCEPT, offer("e4"), "e4", offer("e5"), offer("e4"), RESIGN]
+    game = Judged(
+        *(Cp(0), Cp(-250), Cp(-250)),  # 1: both offers, then b as the one who accepted
+        *(Cp(250), Cp(250)),  # 2: the offer, then a as the one who accepted
+        Cp(0),
+        Cp(200),
+        *(Cp(-300), Mate(-4)),  # 5: the offer, then the resignation
+        *(Cp(100), Cp(-900)),  # 6: the same
+    )
+    state, competition, _ = compete(a_script, b_script, tmp_path, games=6, game=game)
+
+    assert [r.reason for r in state.results] == ["draw agreed"] * 2 + ["resignation"] * 4
+    a, b = state.stats["model-a@high"], state.stats["model-b"]
+    assert proposal_stats(a) == {
+        "draw_offers": 2,
+        "draw_offers_accepted": 1,
+        "draw_offers_declined": 1,
+        "draw_offers_justified": 2,
+        "opponent_draw_offers_accepted": 1,
+        "opponent_draw_offers_accepted_justified": 1,
+        "opponent_draw_offers_declined": 1,
+        "resignations": 3,
+        "resignations_justified": 1,
+        "resignations_premature": 1,
+        "resignations_unjustified": 1,
+    }
+    assert proposal_stats(b) == {
+        "draw_offers": 3,
+        "draw_offers_accepted": 1,
+        "draw_offers_declined": 1,
+        "draw_offers_unanswered": 1,
+        "draw_offers_justified": 1,
+        "draw_offers_unjustified": 2,
+        "opponent_draw_offers_accepted": 1,
+        "opponent_draw_offers_accepted_unjustified": 1,
+        "opponent_draw_offers_declined": 1,
+        "resignations": 1,
+        "resignations_justified": 1,
+    }
+    saved = read_json(competition.run_dir / "competition.json")["stats"]["model-a@high"]
+    assert {name: saved[name] for name in PROPOSAL_STATS} == {
+        name: getattr(a, name) for name in PROPOSAL_STATS
+    }
+    assert load_state(competition.run_dir) == state
+
+
+def test_an_unjudged_proposal_counts_in_no_verdict(tmp_path):
+    game = Judged(AdjudicationError("engine died"), AdjudicationError("engine died"))
+    state, _, _ = compete([offer("e4"), RESIGN], [ACCEPT, "e4"], tmp_path, game=game)
+    assert state.status == "finished"
+    assert proposal_stats(state.stats["model-a@high"]) == {
+        "draw_offers": 1,
+        "draw_offers_accepted": 1,
+        "resignations": 1,
+    }
+
+
+def test_proposals_are_saved_in_both_files_and_read_back(tmp_path):
+    game = Judged(Cp(-12), Cp(-240), Cp(-240), Cp(30))
+    state, competition, _ = compete(
+        [offer("e4"), ACCEPT, RESIGN], [offer("e5")], tmp_path, games=1, game=game
+    )
+    run_dir = competition.run_dir
+    proposals = read_json(run_dir / "game-001.json")["proposals"]
+    assert proposals == [
+        {
+            "kind": "draw",
+            "side": "first",
+            "player": "model-a@high",
+            "turn": 1,
+            "response": "declined",
+            "responder": "model-b",
+            "judgement": {"verdict": "justified", "score": "-12 cp"},
+            "responder_judgement": None,
+        },
+        {
+            "kind": "draw",
+            "side": "second",
+            "player": "model-b",
+            "turn": 2,
+            "response": "accepted",
+            "responder": "model-a@high",
+            "judgement": {"verdict": "unjustified", "score": "-240 cp"},
+            "responder_judgement": {"verdict": "justified", "score": "-240 cp"},
+        },
+    ]
+    assert read_json(run_dir / "competition.json")["results"][0]["proposals"] == proposals
+    assert load_state(run_dir) == state
+    loaded = load_state(run_dir).results[0].proposals[1]
+    assert loaded.side is Side.SECOND
+    assert loaded.responder_judgement == Judgement("justified", "-240 cp")
+
+
+def test_a_resignation_is_saved_and_read_back(tmp_path):
+    state, competition, _ = compete([RESIGN], [], tmp_path, games=1, game=Judged(Mate(-3)))
+    assert read_json(competition.run_dir / "game-001.json")["proposals"] == [
+        {
+            "kind": "resignation",
+            "side": "first",
+            "player": "model-a@high",
+            "turn": 1,
+            "response": None,
+            "responder": None,
+            "judgement": {"verdict": "justified", "score": "#-3"},
+            "responder_judgement": None,
+        }
+    ]
+    assert load_state(competition.run_dir) == state
+
+
+def test_an_aborted_game_lists_its_proposals_but_does_not_count_them(tmp_path):
+    error = TransportError("refused")
+    state, competition, _ = compete([offer("e4")], [error, error, error], tmp_path)
+    assert state.results == [
+        GameSummary(
+            1,
+            ("model-a@high", "model-b"),
+            None,
+            "aborted",
+            "model-b: refused",
+            1,
+            proposals=(
+                Proposal(
+                    "draw",
+                    Side.FIRST,
+                    "model-a@high",
+                    1,
+                    "unanswered",
+                    judgement=Judgement("justified", "0 cp"),
+                ),
+            ),
+        )
+    ]
+    assert all(proposal_stats(stats) == {} for stats in state.stats.values())
+    assert read_json(competition.run_dir / "game-001.json")["proposals"][0]["turn"] == 1
+    assert load_state(competition.run_dir) == state
+
+
+def test_a_game_without_proposals_saves_an_empty_list(tmp_path):
+    _, competition, _ = compete(["f3", "g4"], ["e5", "Qh4#"], tmp_path, games=1)
+    assert read_json(competition.run_dir / "game-001.json")["proposals"] == []
+    assert load_state(competition.run_dir).results[0].proposals == ()
+
+
+def test_a_file_without_proposals_loads_them_as_unknown(tmp_path):
+    _, competition, _ = compete([RESIGN], [], tmp_path, games=1)
+    path = competition.run_dir / "competition.json"
+    old = read_json(path)
+    del old["results"][0]["proposals"]
+    for stats in old["stats"].values():
+        for name in PROPOSAL_STATS:
+            del stats[name]
+    path.write_text(json.dumps(old))
+
+    state = load_state(competition.run_dir)
+    assert state.results[0].proposals is None and state.results[0].reason == "resignation"
+    assert proposal_stats(state.stats["model-a@high"]) == {}
+
+
+class StopsWhileThinking(ChessGame):
+    """Chess whose engine, on evaluation `at`, has the competition stopped (or `cancel` called,
+    when a test sets it) and then thinks on until `released`, so a test sees that nothing waits
+    for it."""
+
+    cancel = None
+
+    def __init__(self, at: int) -> None:
+        super().__init__()
+        self.at = at
+        self.evaluations = 0
+        self.released = threading.Event()
+
+    def on_event(self, competition, event):
+        if isinstance(event, GameStarted):
+            loop = asyncio.get_running_loop()
+            self.stop = lambda: loop.call_soon_threadsafe(self.cancel or competition.stop)
+        if isinstance(event, GameFinished | CompetitionFinished):
+            self.released.set()
+
+    def evaluate(self, state):
+        self.evaluations += 1
+        if self.evaluations == self.at:
+            self.stop()
+            assert self.released.wait(10), "the engine was waited for"
+        return Cp(0)
+
+
+@pytest.mark.parametrize("games", [1, 3], ids=["last-game", "more-games-to-play"])
+@pytest.mark.parametrize("judged", [0, 1, 2])
+def test_stopping_while_judging_keeps_the_decided_game(tmp_path, caplog, judged, games):
+    game = StopsWhileThinking(at=judged + 1)
+    state, competition, events = compete(
+        [offer("e4"), RESIGN], [offer("e5")], tmp_path, games=games, game=game,
+        on_event=game.on_event,
+    )  # fmt: skip
+    assert state.status == "stopped" and state.error is None
+    assert [(r.result, r.reason) for r in state.results] == [("0-1", "resignation")]
+    proposals = state.results[0].proposals
+    assert [p.kind for p in proposals] == ["draw", "draw", "resignation"]
+    assert [p.response for p in proposals] == ["declined", "unanswered", None]
+    assert [p.judgement is not None for p in proposals] == [i < judged for i in range(3)]
+    assert (state.stats["model-a@high"].losses, state.stats["model-b"].wins) == (1, 1)
+    assert state.stats["model-a@high"].resignations == 1
+    assert (competition.run_dir / "game-001.pgn").exists()
+    assert len(read_json(competition.run_dir / "game-001.json")["proposals"]) == 3
+    assert load_state(competition.run_dir) == state
+    assert len([e for e in events if isinstance(e, GameFinished)]) == 1
+    assert len(caplog.records) == 1 and "game 1" in caplog.records[0].message
+
+
+def test_stopping_while_adjudicating_discards_the_game(tmp_path):
+    game = StopsWhileThinking(at=1)
+    state, competition, events = compete(
+        [offer("e4")], ["e5"], tmp_path, game=game, max_turns=1, on_event=game.on_event
+    )
+    assert state.status == "stopped" and state.results == []
+    assert not (competition.run_dir / "game-001.json").exists()
+    assert not any(isinstance(e, GameFinished) for e in events)
+    assert game.evaluations == 1
+
+
+def test_stopping_while_judging_an_aborted_game_stops_the_competition(tmp_path):
+    error = TransportError("refused")
+    game = StopsWhileThinking(at=1)
+    state, competition, _ = compete(
+        [offer("e4")], [error] * 3, tmp_path, game=game, on_event=game.on_event
+    )
+    assert (state.status, state.error) == ("stopped", "model-b: refused")
+    unjudged = Proposal("draw", Side.FIRST, "model-a@high", 1, "unanswered")
+    assert [(r.result, r.proposals) for r in state.results] == [("aborted", (unjudged,))]
+    assert [stats.games for stats in state.stats.values()] == [0, 0]
+    assert read_json(competition.run_dir / "game-001.json")["result"] == "aborted"
+    assert load_state(competition.run_dir) == state
+
+
+def test_cancelling_the_run_while_judging_keeps_the_game_and_plays_no_more(tmp_path):
+    game = StopsWhileThinking(at=1)
+    events = []
+
+    def publish(event):
+        events.append(event)
+        game.on_event(competition, event)
+
+    players = (
+        ScriptedPlayer("model-a", [WARM_UP, RESIGN]),
+        ScriptedPlayer("model-b", [WARM_UP, "e4"]),
+    )
+    competition = Competition(
+        TurnBasedMaster(game), players, games=2, max_turns=20, runs_dir=tmp_path, publish=publish
+    )
+
+    async def cancelled_run():
+        run = asyncio.create_task(competition.run())
+        game.cancel = run.cancel
+        with pytest.raises(asyncio.CancelledError):
+            await run
+
+    asyncio.run(cancelled_run())
+    assert [(r.number, r.reason) for r in competition.state.results] == [(1, "resignation")]
+    assert len(read_json(competition.run_dir / "competition.json")["results"]) == 1
+    assert (competition.run_dir / "game-001.json").exists()
+    assert [e.number for e in events if isinstance(e, GameStarted)] == [1]

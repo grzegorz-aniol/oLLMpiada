@@ -118,7 +118,7 @@ game: it is saved with no result and the competition stops
 
 ```bash
 uv sync
-brew install stockfish          # or apt; adjudicates chess games at the turn limit
+brew install stockfish          # or apt; adjudicates chess games at the turn limit, judges draw offers and resignations
 cp .env.example .env            # fill tokens for providers that need them
 $EDITOR config/models.json      # providers and models available for competitions
 uv run ollmpiada models         # configured models and whether they are available

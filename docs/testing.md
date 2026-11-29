@@ -44,9 +44,12 @@ uv run pytest tests/test_x.py -k name   # one test
   turns the opening off everywhere.
   A test of the opening rule itself is marked `@pytest.mark.opening` and runs
   with the real value.
-- **Rule: no engine in tests.** Turn-limit adjudication is tested with `Judged`
+- **Rule: no engine in tests.** Turn-limit adjudication and the judging of draw
+  offers and resignations are tested with `Judged`
   in `tests/fakes.py`, chess whose `evaluate` returns prepared scores, and CLI
-  tests replace `ChessGame.session` so no engine starts. One test runs the real
+  tests replace `ChessGame.session` so no engine starts. The autouse fixture
+  `no_engine` in `tests/conftest.py` scores every position 0 in a chess game without
+  an engine, so any test may resign or offer a draw. One test runs the real
   Stockfish and is skipped when it is not installed.
 - Experiment [servers](experiments.md#servers) are tested without a GPU or a real
   server: `tests/fake_server.py` is a small HTTP server a provider's `start`

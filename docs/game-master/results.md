@@ -6,7 +6,8 @@ related: ["README.md", "turns.md", "../configuration.md", "../product.md"]
 
 [Game master](README.md)
 
-How a game ends, how the turn limit is adjudicated, and how statistics are counted.
+How a game ends, how the turn limit is adjudicated, how draw offers and resignations
+are recorded and judged, and how statistics are counted.
 
 ## End of game
 
@@ -37,6 +38,8 @@ How a game ends, how the turn limit is adjudicated, and how statistics are count
   10-second communication timeout, about 15 seconds) and the score from White's
   view decides: at least `ADJUDICATION_WIN_CP` (500 centipawns, 5 pawns) for one
   side, or a forced mate for it, wins; anything else is a draw.
+  Every evaluation is a new game for Stockfish, which clears its hash, so it depends
+  only on the position and the moves that led to it, not on what was evaluated before.
   The outcome's `score` keeps the evaluation, as centipawns from White's view
   (`+612 cp`, `-48 cp`) or a mate in N moves (`#+3` White mates, `#-2` Black
   mates), and the PGN ends with it as a comment (`{ Stockfish: +612 cp }`). The
@@ -56,9 +59,58 @@ How a game ends, how the turn limit is adjudicated, and how statistics are count
   group so Ctrl+C reaches only the app, and is closed when the competition ends.
   It referees; it never plays (see [product](../product.md#non-goals)).
 - A draw offer stays open for the opponent's next answer only; any move by the
-  opponent declines it.
+  opponent declines it, a move with a counter-offer included.
 - Fivefold repetition and the 75-move rule stay in the table for completeness:
   from a normal start the threefold and 50-move claims always come first.
+
+## Draw offers and resignations
+
+Each game's result lists its `proposals` (`Proposal` in `game_master.py`): every
+draw offer and resignation, in order. They are recorded for later analysis; the
+terminal shows none of it.
+
+- **Rule:** only an accepted answer proposes: a draw offer made together with a
+  move, or the action `resign`. A rejected attempt, and `offer_draw` beside another
+  action, are not proposals.
+- A draw offer's `response` is `accepted` (the opponent answers `accept_draw`),
+  `declined` (the opponent makes a move) or `unanswered`: the offering move ended
+  the game or reached the turn limit, the opponent resigned or lost by illegal
+  answers, or the game was aborted. `responder` names the player who accepted or
+  declined it. A resignation has neither (`null`), since it needs no answer. `turn`
+  is the place of the proposal's turn in the game's `turns`, counted from 1.
+- **Rule:** every draw offer, whatever became of it, and every resignation is judged
+  (`Game.judge`): was it justified for the side that made it? An offer is judged on the
+  position right after the move that carried it, a resignation on the game's final
+  position. The result is the proposal's `judgement`. Aborted games are judged too.
+- **Rule:** accepting a draw is judged as well, on the same position and by the draw
+  rule, from the view of the side that accepted (`responder_judgement`). Declining is
+  not judged, so the field is `null` for every other proposal.
+- **Rule:** for chess, Stockfish evaluates the position (`ChessGame.evaluate`), and the
+  score from the view of the judged side gives the `verdict`:
+
+  | Score for the judged side | Resigning | Offering or accepting a draw |
+  | --- | --- | --- |
+  | -500 cp or worse (`ADJUDICATION_WIN_CP`), or a forced mate against it | `justified` | `justified` |
+  | -200 cp (`CLEAR_LEAD_CP`) to -499 cp | `premature` | `justified` |
+  | -199 cp to +199 cp | `unjustified` | `justified` |
+  | +200 cp or better, or a forced mate for it | `unjustified` | `unjustified` |
+
+  The judgement's `score` keeps the evaluation in the format and view of the
+  outcome's `score`: from White's view, whoever is judged. A mate already on the board,
+  given by a move with an offer, is `#+0` (White gave mate) or `#-0` (Black did). A game
+  that does not implement `judge`, such as bridge, whose every turn is move-only, judges
+  nothing.
+- **Rule:** a judgement never changes a game. The game master judges all of a game's
+  proposals once play is over, in a worker thread and before it publishes
+  `GameFinished`, so no turn waits for it. When judging fails (`AdjudicationError`) or
+  the competition is stopped meanwhile, the result stands and the game is saved and
+  counted as without judging; the rest of its proposals keep `null` judgements, without
+  asking the engine again (a hung one takes about 15 seconds to give up on), and one
+  warning is logged. Adjudication aborts the game, or discards it on a stop, because
+  there the result depends on it.
+- A saved file without `proposals`, written before they were recorded, loads with
+  `None` for each game (unknown, not an empty list), and its statistics load with
+  every counter of proposals at 0.
 
 ## Statistics
 
@@ -109,8 +161,18 @@ effort (see [configuration](../configuration.md#model-fields)).
   a server reports usage without them (llama.cpp sends no
   `completion_tokens_details`).
 - **Illegal attempts** - rejected answers, total and per game.
+- **Draw offers and resignations** - the player's
+  [proposals](#draw-offers-and-resignations) over its counted games. `draw_offers` it
+  made is the sum of `draw_offers_accepted`, `draw_offers_declined` and
+  `draw_offers_unanswered`; `opponent_draw_offers_accepted` and
+  `opponent_draw_offers_declined` count its own answers to the opponent's offers.
+  `resignations` counts the games it resigned. Verdicts on its own
+  proposals count in `draw_offers_justified` and `draw_offers_unjustified`, and in
+  `resignations_justified`, `resignations_premature` and `resignations_unjustified`;
+  verdicts on the offers it accepted in `opponent_draw_offers_accepted_justified` and
+  `opponent_draw_offers_accepted_unjustified`. A missing judgement counts in none.
 
 Each finished game is written to the competition folder in `.local/runs/` with its game
 record (PGN for chess, PBN for bridge), result, reason, adjudication score, points (in a game
-with points) and per-move costs; the competition file holds the settings,
+with points), proposals and per-move costs; the competition file holds the settings,
 prompt version and totals.

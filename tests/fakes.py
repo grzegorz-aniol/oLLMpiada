@@ -90,16 +90,19 @@ class SeededStart(ChessGame):
 
 class Judged(ChessGame):
     """Chess whose engine is replaced by prepared scores from White's view, one per
-    evaluated position."""
+    evaluated position; an error in place of a score is raised."""
 
-    def __init__(self, *scores: Score) -> None:
+    def __init__(self, *scores: Score | Exception) -> None:
         super().__init__()
         self.scores = list(scores)
         self.evaluated: list[chess.Board] = []
 
     def evaluate(self, state: chess.Board) -> Score:
         self.evaluated.append(state)
-        return self.scores[len(self.evaluated) - 1]
+        score = self.scores[len(self.evaluated) - 1]
+        if isinstance(score, Exception):
+            raise score
+        return score
 
 
 class MovesOnly(Game[tuple[str, ...]]):

@@ -4,6 +4,7 @@ import shutil
 
 import chess
 import pytest
+from chess.engine import Cp, Mate, MateGiven, PovScore, Score
 from rich.console import Console
 
 from ollmpiada.config import load_settings
@@ -11,11 +12,13 @@ from ollmpiada.games.base import (
     OPENING_MOVES,
     GameSetupError,
     IllegalMove,
+    Judgement,
     Outcome,
     Side,
 )
-from ollmpiada.games.chess_game import ADJUDICATION_WIN_CP, DARK_LAST, LIGHT_LAST
+from ollmpiada.games.chess_game import ADJUDICATION_WIN_CP, DARK_LAST, LIGHT_LAST, ChessGame
 from ollmpiada.registry import MASTERS
+from tests.fakes import Judged
 
 game = MASTERS["chess"].game
 STOCKFISH = load_settings().stockfish
@@ -404,12 +407,44 @@ def test_answer_format_asks_for_the_move_alone_in_the_opening_and_names_the_lega
 
 
 @pytest.mark.skipif(shutil.which(STOCKFISH) is None, reason="Stockfish is not installed")
-def test_stockfish_adjudicates_a_queen_up_position_for_white():
+def test_stockfish_judges_a_queen_up_position_for_white():
     settings = load_settings({"OLLMPIADA_STOCKFISH": STOCKFISH})
     queen_up = chess.Board("4k3/8/8/8/8/8/3QK3/8 b - - 0 1")
     with game.session(settings):
         outcome = game.adjudicate(queen_up)
+        resignation = game.judge(queen_up, Side.SECOND, "resignation")
+        # A draw offer made with the move that ends the game is judged there, where nobody
+        # can move.
+        mated = game.judge(play("f3", "e5", "g4", "Qh4#"), Side.SECOND, "draw")
+        stalemate = chess.Board("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1")
+        stalemated = game.judge(stalemate, Side.FIRST, "draw")
     assert outcome.winner is Side.FIRST and outcome.adjudicated and outcome.score
+    assert resignation.verdict == "justified" and resignation.score
+    assert mated == Judgement("unjustified", "#-0")
+    assert stalemated == Judgement("justified", "0 cp")
+
+
+class RecordingEngine:
+    """Stands in for a Stockfish process, recording the game each position belongs to."""
+
+    def __init__(self) -> None:
+        self.games: list[object] = []
+
+    def analyse(self, board, limit, *, game=None):
+        self.games.append(game)
+        return {"score": PovScore(Cp(50), board.turn)}
+
+
+def test_every_evaluation_is_a_new_game_for_the_engine(monkeypatch):
+    # The engine keeps its hash, and so a trace of earlier positions, within one game.
+    chess_game = ChessGame()
+    engine = RecordingEngine()
+    monkeypatch.setattr(chess_game, "_engine", engine)
+    state = play("e4")
+    assert chess_game.adjudicate(state).score == "-50 cp"
+    assert chess_game.judge(state, Side.FIRST, "resignation").score == "-50 cp"
+    assert chess_game.judge(state, Side.SECOND, "draw").score == "-50 cp"
+    assert len(set(map(id, engine.games))) == 3 and None not in engine.games
 
 
 def test_session_names_the_setting_when_stockfish_does_not_start(tmp_path):
@@ -428,3 +463,47 @@ def test_session_names_the_setting_when_the_program_never_speaks_uci(monkeypatch
     with pytest.raises(GameSetupError, match="OLLMPIADA_STOCKFISH"):
         with game.session(settings):
             pass
+
+
+# --- judging draw offers and resignations ---
+
+JUDGED = [
+    # The score from the proposer's view, its verdicts as a resignation and as a draw offer.
+    (Mate(0), "justified", "justified"),
+    (Mate(-1), "justified", "justified"),
+    (Mate(-30), "justified", "justified"),
+    (Cp(-501), "justified", "justified"),
+    (Cp(-500), "justified", "justified"),
+    (Cp(-499), "premature", "justified"),
+    (Cp(-200), "premature", "justified"),
+    (Cp(-199), "unjustified", "justified"),
+    (Cp(0), "unjustified", "justified"),
+    (Cp(199), "unjustified", "justified"),
+    (Cp(200), "unjustified", "unjustified"),
+    (Cp(900), "unjustified", "unjustified"),
+    (Mate(30), "unjustified", "unjustified"),
+    (Mate(1), "unjustified", "unjustified"),
+    (MateGiven, "unjustified", "unjustified"),
+]
+
+
+def verdicts(score: Score, side: Side) -> tuple[str, str]:
+    judged = Judged(score, score)
+    state = judged.new_state(0)
+    resignation = judged.judge(state, side, "resignation")
+    return resignation.verdict, judged.judge(state, side, "draw").verdict
+
+
+@pytest.mark.parametrize(("score", "resignation", "draw"), JUDGED)
+def test_proposals_are_judged_from_the_view_of_the_side_that_made_them(score, resignation, draw):
+    assert verdicts(score, Side.FIRST) == (resignation, draw)
+    assert verdicts(-score, Side.SECOND) == (resignation, draw)
+
+
+@pytest.mark.parametrize(
+    ("score", "text"), [(Cp(-612), "-612 cp"), (Mate(3), "#+3"), (Mate(-2), "#-2")]
+)
+@pytest.mark.parametrize("side", Side)
+def test_a_judgement_keeps_the_score_from_whites_view(score, text, side):
+    game = Judged(score)
+    assert game.judge(game.new_state(0), side, "draw").score == text
