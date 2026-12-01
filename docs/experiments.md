@@ -60,7 +60,7 @@ once and played by one command, which can be run again until everything is playe
 | `game` | yes | A game name, as for `--game` (`chess`, `bridge`) |
 | `games` | yes | Games per competition, at least 1; even for a game played in duplicate pairs (bridge) |
 | `max_turns` | no | Moves per side before adjudication, at least 1. Follows `ollmpiada run`: a game with a turn limit defaults to the [`--max-turns` default](architecture.md#cli-and-terminal-ui), a game without one rejects the field |
-| `models` | yes | Short name to `<model-id>[@effort]`, the player names of [model fields](configuration.md#model-fields) |
+| `models` | yes | Short name to `<model-id>[@effort]`, the player names of [model fields](configuration.md#model-fields), or to an object that also sets its [variant](#model-variants) |
 | `competitions` | yes | At least one entry, played in this order |
 | `competitions[].players` | yes | Two short names in side order: the first plays the first side in odd games |
 | `competitions[].runs` | no | How many finished competitions of this pair are wanted, at least 1; default 1 |
@@ -71,16 +71,59 @@ problem: an unknown field, a missing or out-of-range value, an unknown game, a
 `max_turns` for a game without a turn limit, an odd `games` for bridge, a model
 name `ollmpiada run` would reject (an unknown model id, an effort the model does
 not list, a model whose token is not set), a competition with an unknown short
-name or the same player twice, and a competition listed twice. Two entries are
+name or the same player twice, a [variant](#model-variants) the model cannot
+take, two variants that need one server started differently in the same competition, and a
+competition listed twice. Two entries are
 the same competition when they name the same two players in the same order after
 the short names are resolved; the reverse order is another competition.
+
+### Model variants
+
+A model entry can also be an object that runs the model differently from its plain config:
+fields added to every request sent to it (the warm-up included), arguments for the server
+that runs it, or both.
+
+```json
+"models": {
+  "NOKEYS": {"player": "decision-model", "request": {"question": {"option_keys": "hide"}}},
+  "ORDERS": {"player": "decision-model", "server_args": ["--orders", "2"]},
+  "B32": {"player": "instruct-7b@none", "request": {"body": {"min_p": 0.1}}}
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `player` | `<model-id>[@effort]` |
+| `request.body` | Top-level fields of the request body, for any `api` |
+| `request.question` | Fields of every question (`action`, `offer_draw`, `move`, `piece`, ...); `systemone` models only |
+| `server_args` | List of arguments appended, shell-quoted, to the provider's [`start`](configuration.md#provider-fields) command; only for a provider that has one |
+
+- **Decision: variants are set in the experiment, not in `models.json`,** because they are what
+  the experiment varies. A setting that a request can carry goes to `request`, so the server
+  can stay up; one that only exists at start (basal-serve's `--orders`, `--reread`) goes to
+  `server_args`. They are appended to the end of `start`, which must pass them on to the server.
+- **Rule:** request fields only add. A field the player sends itself (`model`, `state`,
+  `questions`; `type`, `instructions`, `criteria` of a question; `messages`, `tools`,
+  `max_tokens`, `reasoning_effort` and the like for an LLM) is refused when the file is
+  loaded, so an experiment cannot change the prompt or the options behind the player's back.
+- **Rule:** a variant does not change the player's name, but `competition.json` saves it under
+  `variants` (player name to its variant; an empty object when all are plain), and it decides
+  which runs count ([done and pending](#done-and-pending)). One experiment therefore cannot
+  play the same pair with two variants, nor a model against itself; use one experiment per
+  variant. The [prompt version](game-master/prompts.md#prompts) does not cover variants.
+- **Sensitive:** nothing checks that a request field takes effect. basal-serve and llama.cpp
+  ignore unknown request fields, so a misspelled name plays the plain variant; PydanticAI drops
+  sampling fields (`temperature`, ...) for Claude models that refuse them; and a proxy such as
+  Bifrost drops or forwards fields by its own rules (see
+  [model fields](configuration.md#model-fields)). Values are saved in clear text: no secrets.
 
 ## Done and pending
 
 - **Decision: done is read from the run folders; there is no state file.** A
   competition is done when `runs/` holds at least `runs` run folders whose
   `competition.json` has status `finished`, the same two players in the same order
-  (full names with effort) and the experiment's game, games and max turns. A run
+  (full names with effort), the same [variants](#model-variants) (a file
+  without the field has none) and the experiment's game, games and max turns. A run
   folder that matches no competition, or has no readable `competition.json`, is
   ignored.
 
@@ -96,7 +139,7 @@ another effort) makes earlier runs stop matching, so they count for nothing.
 | `ollmpiada experiment list` | The experiment IDs in the root with how many competitions are done, `3/5`; an invalid experiment shows its error instead |
 | `ollmpiada experiment status <id>` | One row per competition: number, players, wanted runs, finished runs, failed attempts and its run folders (an unfinished one with its status) |
 | `ollmpiada experiment run <id>` | Prepares the [servers](#servers) and plays the missing runs of each pending competition, then prints the status table and how many competitions are done |
-| `ollmpiada experiment run <id> --dry-run` | Prints, per pending competition, which servers it would stop, whose `cleanup` it would run and which servers it would start, then what the end stops and cleans up; starts, stops and asks nothing |
+| `ollmpiada experiment run <id> --dry-run` | Prints, per pending competition, which servers it would stop, whose `cleanup` it would run and which servers it would start, with the variants of its players, then what the end stops and cleans up; starts, stops and asks nothing |
 
 - **Decision: one competition at a time, in file order.** No reordering and no
   parallel runs, because one GPU serves the local models. A competition that does
@@ -153,7 +196,7 @@ previous one loaded and starts what this one needs. It does so from three option
   one process group. A stop sends SIGTERM to the group, waits up to
   `STOP_TIMEOUT_S` for every process to end, sends SIGKILL if any is left,
   and then waits until `models_url` stops answering, so the GPU memory is free
-  before the next start. The group id goes to `<services dir>/<provider>.pid`, so a
+  before the next start. The group id and the start command go to `<services dir>/<provider>.pid`, so a
   runner that was killed hard finds a group still running on its next start, adopts
   it and stops it like one it started. Servers without `start` (the router) are
   never signalled; `cleanup` is all the runner does to them.
@@ -165,7 +208,8 @@ previous one loaded and starts what this one needs. It does so from three option
   `/proc`); otherwise it is deleted and the group, an unrelated one, is left alone.
   Off Linux there is no `/proc` and nothing is adopted.
 - **Decision: GPU preparation before each competition.** In this order:
-  1. stop every owned server the competition does not use;
+  1. stop every owned server the competition does not use, or that was started with another
+     command than it needs ([`server_args`](#model-variants));
   2. run the `cleanup` of every provider that has one, used or not;
   3. start the owned servers it uses that are not running, then wait until every
      provider it uses is ready;
@@ -175,15 +219,15 @@ previous one loaded and starts what this one needs. It does so from three option
   models. Step 2 cleans up the providers the competition uses as well, because a
   server that keeps running (the router) would otherwise hold the previous
   competition's model next to the new one; the competition's warm-up loads what it
-  needs again. An owned server the next competition still uses stays up, without a
-  restart; one whose processes have all exited (killed for memory, say) is
+  needs again. An owned server the next competition still uses, with the same start command,
+  stays up without a restart; one whose processes have all exited (killed for memory, say) is
   forgotten, and started again in step 3 when the competition uses it. On exit,
   also after Ctrl+C or an error, the runner stops every owned server it started or
   adopted and, if it prepared a competition, runs every `cleanup`. A `cleanup` that
   fails or takes longer than `STOP_TIMEOUT_S`, or a server that does not start or
   get ready, fails the competition (a server that did not get ready is stopped
-  first), and the runner moves on to the next one. A server does not start when the
-  services dir cannot be created, its log or PID file cannot be written, or its
+  first), and the runner moves on to the next one. A server does not start when something already answers at its `models_url`
+  (it would pass for ours, whatever its flags), or when the services dir cannot be created, its log or PID file cannot be written, or its
   process cannot be spawned; a missing or broken `start` command still starts the
   shell that runs it, so it shows as a server that exited before it was ready.
 

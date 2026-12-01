@@ -263,6 +263,10 @@ supplies only the question names and the options:
   instruction or its options, never in an extra section of `state`: every question
   of the query shares the `state`, so it would change the `move` question too.
 
+An experiment can add fields to the request and to each question (see
+[model variants](../experiments.md#model-variants)); they never replace the ones
+above.
+
 The response must contain each choice under its question name, either at the top
 level or inside `answers`, `results`, `result`, `output`, `data` or
 `predictions`, matching the client in the author's `decision-one-evals` project.

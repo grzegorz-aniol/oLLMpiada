@@ -12,8 +12,8 @@ from chess.engine import Cp
 
 from ollmpiada import cli
 from ollmpiada.cli import main
-from ollmpiada.competition import Competition
-from ollmpiada.config import load_models
+from ollmpiada.competition import Competition, load_state
+from ollmpiada.config import Variant, load_models
 from ollmpiada.experiment import ExperimentError, load_experiment, progress
 from ollmpiada.games.chess_game import ChessGame
 from ollmpiada.players import resolve_player
@@ -23,6 +23,7 @@ from ollmpiada.servers import Servers
 from tests.fakes import WARM_UP, FakeServer, ScriptedPlayer, gone
 
 RESIGN = TurnAnswer(action="resign")
+NO_KEYS = {"request": {"question": {"option_keys": "hide"}}}
 MODELS = {"L": "local-llm@high", "B": "basal-mini", "C": "claude@none"}
 
 
@@ -43,7 +44,9 @@ def write_experiment(root, id="exp", **fields):
     return folder
 
 
-def write_run(folder, name, players, *, status="finished", game="chess", games=2, max_turns=50):
+def write_run(
+    folder, name, players, *, status="finished", game="chess", games=2, max_turns=50, variants=None
+):
     """A run folder as the runner saves it, with only the fields that decide whether it
     counts."""
     run = folder / "runs" / name
@@ -55,6 +58,8 @@ def write_run(folder, name, players, *, status="finished", game="chess", games=2
         "max_turns": max_turns,
         "status": status,
     }
+    if variants is not None:
+        saved["variants"] = variants
     (run / "competition.json").write_text(json.dumps(saved))
 
 
@@ -95,7 +100,7 @@ def played(monkeypatch):
                 raise TransportError("connection refused")
             return await super().play(request)
 
-    def fake_create(name, models, *, timeout_s):
+    def fake_create(name, models, *, timeout_s, extras):
         resolve_player(name, models)
         if not competitions or len(competitions[-1]) == 2:
             competitions.append(())
@@ -142,6 +147,31 @@ def test_an_experiment_resolves_short_names_and_the_default_turn_limit(root, mod
         ({"competitions": [{"players": ["B", "B"]}]}, "pick two different players"),
         ({"competitions": []}, "at least 1 item"),
         ({"competiton": []}, "Extra inputs are not permitted"),
+        (
+            {"models": {**MODELS, "L": {"player": "local-llm@high", **NO_KEYS}}},
+            "model 'L': model 'local-llm' is not a systemone model; it takes no question",
+        ),
+        (
+            {
+                "models": {
+                    **MODELS,
+                    "B": {"player": "basal-mini", "request": {"body": {"state": "x"}}},
+                }
+            },
+            "model 'B': ollmpiada sets state of 'basal-mini' itself",
+        ),
+        (
+            {"models": {**MODELS, "B": {"player": "basal-mini", "server_args": ["--orders", "2"]}}},
+            "model 'B': provider 'basal' has no start; it takes no server_args",
+        ),
+        (
+            {"models": {**MODELS, "B": {"player": "basal-mini", "server_args": "--orders 2"}}},
+            "Input should be a valid tuple",
+        ),
+        (
+            {"models": {**MODELS, "B": {"player": "basal-mini", "request": {"headers": {}}}}},
+            "Extra inputs are not permitted",
+        ),
     ],
 )
 def test_an_invalid_experiment_is_rejected_with_its_reason(root, models, fields, message):
@@ -149,6 +179,29 @@ def test_an_invalid_experiment_is_rejected_with_its_reason(root, models, fields,
     with pytest.raises(ExperimentError, match="experiment.json") as error:
         load_experiment(folder, models)
     assert message in str(error.value)
+
+
+def test_server_args_reach_the_start_command_and_must_agree_within_a_competition(
+    root, models_file, models
+):
+    add_server_fields(
+        models_file, local={"start": "serve it", "models_url": "http://127.0.0.1:9/models"}
+    )
+    models = load_models(models_file)
+    ordered = {"server_args": ["--orders", "2", "--name", "two words"]}
+    entries = {"L": {"player": "local-llm@high", **ordered}, "N": {"player": "local-llm@low"}}
+    folder = write_experiment(root, models={**MODELS, **entries})
+    [planned] = load_experiment(folder, models).competitions
+    local, _ = planned.models(models)
+    assert local.provider.start == "serve it --orders 2 --name 'two words'"
+    assert models["local-llm"].provider.start == "serve it"
+    assert planned.saved_variants == {"local-llm@high": ordered}
+
+    both = write_experiment(
+        root, "both", models={**MODELS, **entries}, competitions=[{"players": ["L", "N"]}]
+    )
+    with pytest.raises(ExperimentError, match="different server_args at once"):
+        load_experiment(both, models)
 
 
 def test_a_missing_experiment_is_rejected(root, models):
@@ -183,6 +236,26 @@ def test_only_finished_runs_with_the_same_players_and_settings_count(root, model
     rows = progress(load_experiment(folder, models))
     assert (rows[0].finished, rows[0].failed, rows[0].done) == (1, 2, True)
     assert (rows[1].finished, rows[1].done) == (2, True)
+
+
+def test_runs_with_other_variants_do_not_count(root, models):
+    lb = ("local-llm@high", "basal-mini")
+    folder = write_experiment(root, models={**MODELS, "B": {"player": "basal-mini", **NO_KEYS}})
+    write_run(folder, "01_before_variants_were_saved", lb)
+    write_run(folder, "02_none", lb, variants={})
+    write_run(folder, "03_same", lb, variants={"basal-mini": NO_KEYS})
+    write_run(
+        folder, "04_other", lb, variants={"basal-mini": {"request": {"body": {"lang": "pl"}}}}
+    )
+    [row] = progress(load_experiment(folder, models))
+    assert [run.path.name for run in row.runs] == ["03_same"]
+
+    plain = write_experiment(root, "plain")
+    write_run(plain, "01_before_variants_were_saved", lb)
+    write_run(plain, "02_none", lb, variants={})
+    write_run(plain, "03_variant", lb, variants={"basal-mini": NO_KEYS})
+    [row] = progress(load_experiment(plain, models))
+    assert [run.path.name for run in row.runs] == ["01_before_variants_were_saved", "02_none"]
 
 
 @pytest.mark.parametrize(
@@ -276,6 +349,40 @@ def test_run_plays_the_missing_runs_in_file_order_and_then_nothing(root, played,
     assert "Nothing to play" in out and "2 of 2 competitions done." in out
 
 
+def test_run_gives_each_player_its_extra_request_fields_and_saves_them(
+    root, played, monkeypatch, capsys
+):
+    folder = write_experiment(
+        root,
+        models={**MODELS, "B": {"player": "basal-mini", **NO_KEYS}, "C": "claude@none"},
+        competitions=[{"players": ["L", "B"]}, {"players": ["C", "L"]}],
+    )
+    assert main(["experiment", "run", "exp", "--dry-run"]) == 0
+    assert (
+        'variant of basal-mini: {"request": {"question": {"option_keys": "hide"}}}'
+        in capsys.readouterr().out
+    )
+    create, given = cli.create_player, []
+
+    def recording(name, models, *, timeout_s, extras):
+        given.append((name, Variant(request=extras).as_json()))
+        return create(name, models, timeout_s=timeout_s, extras=extras)
+
+    monkeypatch.setattr("ollmpiada.cli.create_player", recording)
+    assert main(["experiment", "run", "exp"]) == 0
+    assert given == [
+        ("local-llm@high", {}),
+        ("basal-mini", NO_KEYS),
+        ("claude@none", {}),
+        ("local-llm@high", {}),
+    ]
+    runs = sorted((folder / "runs").iterdir())
+    saved = [json.loads((run / "competition.json").read_text()) for run in runs]
+    assert [s["variants"] for s in saved] == [{"basal-mini": NO_KEYS}, {}]
+    assert load_state(runs[0]).variants == {"basal-mini": NO_KEYS}
+    assert "2 of 2 competitions done." in capsys.readouterr().out
+
+
 def test_run_plays_every_wanted_run_of_a_competition(root, played, models):
     competitions, _ = played
     folder = write_experiment(root, competitions=[{"players": ["L", "B"], "runs": 2}])
@@ -302,10 +409,10 @@ def test_a_failing_competition_is_reported_and_the_next_one_plays(
     else:
         create = cli.create_player
 
-        def broken(name, models, *, timeout_s):
+        def broken(name, models, *, timeout_s, extras):
             if name == "claude@none":
                 raise RuntimeError("a bug")
-            return create(name, models, timeout_s=timeout_s)
+            return create(name, models, timeout_s=timeout_s, extras=extras)
 
         monkeypatch.setattr("ollmpiada.cli.create_player", broken)
     with caplog.at_level(logging.ERROR):
@@ -457,7 +564,7 @@ def test_ctrl_c_while_a_server_gets_ready_stops_it_and_ends_the_experiment(
     groups: list[int] = []
 
     def press_ctrl_c(self, provider, wanted):
-        groups.append(int(pid_file.read_text()))
+        groups.append(int(pid_file.read_text().partition("\n")[0]))
         raise KeyboardInterrupt
 
     monkeypatch.setattr(Servers, "_wait_ready", press_ctrl_c)

@@ -114,7 +114,8 @@ The files are rewritten after every game so a crash loses at most the game in
 progress:
 
 - `competition.json` - settings (game, players, games, max turns or `null` for a
-  game without a turn limit, `seed`), the
+  game without a turn limit, `seed`, and `variants`, the
+  [model variants](experiments.md#model-variants) an experiment set, per player), the
   `CompetitionState` fields (per-player `stats` with the adjudicated counters and,
   in a game with points, `points` from
   [statistics](game-master/results.md#statistics), and each game's result with its

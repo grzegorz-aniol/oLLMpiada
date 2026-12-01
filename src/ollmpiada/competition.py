@@ -213,6 +213,9 @@ class CompetitionState:
     results: list[GameSummary] = field(default_factory=list)
     status: Status = "running"
     error: str | None = None
+    variants: dict[str, dict] = field(default_factory=dict)
+    """How the experiment ran a player differently from its plain config, per player name (the
+    JSON of `Variant`); plain players are left out."""
 
 
 @dataclass(frozen=True)
@@ -307,6 +310,7 @@ class Competition:
         runs_dir: Path,
         seed: int = 0,
         publish: Callable[[CompetitionEvent], None] = lambda event: None,
+        variants: dict[str, dict] | None = None,
         backoff_s: tuple[float, ...] = TRANSPORT_BACKOFF_S,
     ) -> None:
         self._master = master
@@ -331,6 +335,7 @@ class Competition:
             max_turns=max_turns,
             seed=seed,
             stats={name: PlayerStats(name) for name in names},
+            variants=variants or {},
         )
         self._prompt_version = prompt_version(game)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")

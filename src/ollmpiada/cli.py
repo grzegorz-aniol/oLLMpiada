@@ -3,10 +3,11 @@
 import argparse
 import asyncio
 import dataclasses
+import json
 import logging
 import secrets
 import signal
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -25,10 +26,19 @@ from ollmpiada.competition import (
     default_max_turns,
     load_state,
 )
-from ollmpiada.config import ConfigError, Model, Settings, load_models, load_settings
+from ollmpiada.config import (
+    PLAIN,
+    ConfigError,
+    Model,
+    Settings,
+    Variant,
+    load_models,
+    load_settings,
+)
 from ollmpiada.experiment import (
     Experiment,
     ExperimentError,
+    Planned,
     Progress,
     load_experiment,
     progress,
@@ -41,7 +51,7 @@ from ollmpiada.games.base import (
     IllegalMove,
     first_full_move,
 )
-from ollmpiada.players import PlayerError, create_player, resolve_player
+from ollmpiada.players import PlayerError, create_player
 from ollmpiada.players.base import Player, TransportError, TurnRequest, TurnResponse
 from ollmpiada.registry import MASTERS
 from ollmpiada.servers import ServerError, Servers, cleanups, plan, providers_of
@@ -262,13 +272,27 @@ def _compete(
     max_turns: int | None,
     seed: int | None,
     visual: bool,
+    variants: Mapping[str, Variant] | None = None,
 ) -> CompetitionState | None:
     """Play one competition into `settings.runs_dir` and print its summary; None when it could
-    not start, after printing why. A missing seed is drawn at random."""
+    not start, after printing why. A missing seed is drawn at random; `variants` are the
+    experiment's by player name."""
+    variants = variants or {}
+    timeout_s = settings.request_timeout_s
     try:
         players = (
-            create_player(names[0], models, timeout_s=settings.request_timeout_s),
-            create_player(names[1], models, timeout_s=settings.request_timeout_s),
+            create_player(
+                names[0],
+                models,
+                timeout_s=timeout_s,
+                extras=variants.get(names[0], PLAIN).request,
+            ),
+            create_player(
+                names[1],
+                models,
+                timeout_s=timeout_s,
+                extras=variants.get(names[1], PLAIN).request,
+            ),
         )
     except PlayerError as e:
         console.print(f"[red]{escape(str(e))}[/red]", highlight=False)
@@ -288,6 +312,7 @@ def _compete(
             runs_dir=settings.runs_dir,
             seed=secrets.randbelow(2**31) if seed is None else seed,
             publish=publish,
+            variants={name: variant.as_json() for name, variant in variants.items()},
         )
     except CompetitionSetupError as e:
         console.print(f"[red]{escape(str(e))}[/red]", highlight=False)
@@ -425,16 +450,24 @@ def _dry_run(console: Console, models: dict[str, Model], experiment: Experiment)
         console.print("Nothing to play: every competition is done.")
         return 0
     providers = providers_of(models).values()
-    running: list[str] = []
+    running: dict[str, str] = {}
     for number, row in pending:
-        used = {m.provider.name for m in _models_of(row.planned.players, models)}
+        used = {m.provider.name: m.provider for m in row.planned.models(models)}
         steps = plan(providers, running, used)
-        running = [name for name in running if name not in steps.stop] + list(steps.start)
+        running = {name: start for name, start in running.items() if name not in steps.stop}
+        running |= {name: used[name].start or "" for name in steps.start}
         console.print(
             f"[bold]Competition {number} of {len(rows)}:[/bold] {' vs '.join(row.planned.players)}",
             highlight=False,
             soft_wrap=True,
         )
+        for name, variant in row.planned.saved_variants.items():
+            console.print(
+                f"  variant of {name}: {json.dumps(variant)}",
+                highlight=False,
+                markup=False,
+                soft_wrap=True,
+            )
         _print_steps(console, stop=steps.stop, cleanup=steps.cleanup, start=steps.start)
     console.print("[bold]At the end:[/bold]")
     _print_steps(console, stop=running, cleanup=cleanups(providers))
@@ -444,10 +477,6 @@ def _dry_run(console: Console, models: dict[str, Model], experiment: Experiment)
 def _print_steps(console: Console, **steps: Iterable[str]) -> None:
     for label, names in steps.items():
         console.print(f"  {label}: {', '.join(names) or '-'}", highlight=False)
-
-
-def _models_of(players: tuple[str, str], models: dict[str, Model]) -> list[Model]:
-    return [resolve_player(name, models)[0] for name in players]
 
 
 def _run_experiment(
@@ -475,7 +504,7 @@ def _run_experiment(
                 if row.done:
                     continue
                 try:
-                    servers.prepare(_models_of(row.planned.players, models))
+                    servers.prepare(row.planned.models(models))
                 except ServerError as e:
                     console.print(
                         f"[red]Competition {number}:[/red] {escape(str(e))}",
@@ -518,7 +547,7 @@ def _play_runs(
             highlight=False,
             soft_wrap=True,
         )
-        status = _attempt(console, settings, models, experiment, row.planned.players)
+        status = _attempt(console, settings, models, experiment, row.planned)
         if status != "finished":
             break
     return status
@@ -529,7 +558,7 @@ def _attempt(
     settings: Settings,
     models: dict[str, Model],
     experiment: Experiment,
-    players: tuple[str, str],
+    planned: Planned,
 ) -> str:
     """Play one competition of the experiment; its status, or `failed` when it could not start
     or raised, so one broken competition does not end the experiment."""
@@ -539,14 +568,15 @@ def _attempt(
             settings,
             models,
             experiment.game,
-            players,
+            planned.players,
             games=experiment.games,
             max_turns=experiment.max_turns,
             seed=None,
             visual=False,
+            variants=planned.variants,
         )
     except Exception:
-        log.exception("competition %s vs %s failed", *players)
+        log.exception("competition %s vs %s failed", *planned.players)
         return "failed"
     return "failed" if state is None else state.status
 

@@ -16,7 +16,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
-from ollmpiada.config import load_models
+from ollmpiada.config import NO_EXTRAS, RequestExtras, load_models
 from ollmpiada.game_master import GameResult, TurnBasedMaster
 from ollmpiada.games.base import Outcome, Prompt, Questions, Side, first_full_move
 from ollmpiada.games.chess_game import ChessGame
@@ -704,6 +704,28 @@ def test_llm_sends_provider_headers_beside_authorization(models, model_id, reply
     assert sent[0].headers.get("authorization") == authorization
 
 
+@pytest.mark.parametrize(
+    ("model_id", "reply"), [("local-llm", completion_reply), ("claude", anthropic_reply)]
+)
+def test_llm_adds_extra_body_fields_beside_the_reasoning_budget(models, model_id, reply):
+    sent: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        return reply(request)
+
+    model = models[model_id]
+    if model_id == "local-llm":
+        spec = model.spec.model_copy(update={"reasoning_budget": 64})
+        model = dataclasses.replace(model, spec=spec)
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    extras = RequestExtras(body={"cache_prompt": False, "min_p": 0.1})
+    play(create_llm_player("p", model, effort=None, timeout_s=5, extras=extras, http_client=client))
+    body = json.loads(sent[0].content)
+    assert (body["cache_prompt"], body["min_p"]) == (False, 0.1)
+    assert body.get("reasoning_budget_tokens") == (64 if model_id == "local-llm" else None)
+
+
 def test_llm_anthropic_http_error_is_a_transport_error(models):
     sent = []
 
@@ -764,6 +786,46 @@ def test_decision_request_shape_without_token(models):
         "offer_draw": ("DRAW?", {"yes": "Y", "no": "N"}),
         "move": ("MOVE?", {"e2e4": "e4", "g1f3": "Nf3"}),
     }
+
+
+@pytest.mark.parametrize("max_options", [None, 8])
+def test_decision_adds_extra_fields_to_the_body_and_to_every_question(models, max_options):
+    def sent_with(extras):
+        sent = []
+        model = models["basal-mini"]
+        spec = model.spec.model_copy(update={"max_options": max_options})
+        player = DecisionPlayer(
+            "d",
+            dataclasses.replace(model, spec=spec),
+            timeout_s=5,
+            extras=extras,
+            transport=httpx.MockTransport(answering({}, sent)),
+        )
+        play(player, GROUPED)
+        return json.loads(sent[0].content)
+
+    plain = sent_with(NO_EXTRAS)
+    extras = RequestExtras(body={"lang": "en"}, question={"option_keys": "hide"})
+    extended = sent_with(extras)
+    assert extended.pop("lang") == "en"
+    assert len(plain["questions"]) > 2
+    for question in extended["questions"].values():
+        assert question.pop("option_keys") == "hide"
+    assert extended == plain
+
+
+@pytest.mark.parametrize(
+    ("model_id", "extras", "message"),
+    [
+        ("claude", {"question": {"option_keys": "hide"}}, "takes no question"),
+        ("local-llm", {"body": {"messages": []}}, "sets messages of 'local-llm' itself"),
+        ("basal-mini", {"body": {"questions": {}}}, "sets questions of 'basal-mini' itself"),
+        ("basal-mini", {"question": {"criteria": {}}}, "sets criteria of 'basal-mini' itself"),
+    ],
+)
+def test_extras_that_replace_what_the_player_sends_are_refused(models, model_id, extras, message):
+    with pytest.raises(PlayerError, match=message):
+        create_player(model_id, models, timeout_s=5, extras=RequestExtras(**extras))
 
 
 def test_decision_offers_accept_draw_only_while_pending_and_sends_token(models):

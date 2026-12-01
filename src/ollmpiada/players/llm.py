@@ -19,7 +19,7 @@ from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 
-from ollmpiada.config import Effort, Model, OutputMode
+from ollmpiada.config import NO_EXTRAS, Effort, Model, OutputMode, RequestExtras
 from ollmpiada.games.base import Prompt
 from ollmpiada.players.base import (
     ANSWER_TITLE,
@@ -132,12 +132,14 @@ def create_llm_player(
     *,
     effort: Effort | None,
     timeout_s: float,
+    extras: RequestExtras = NO_EXTRAS,
     http_client: httpx2.AsyncClient | None = None,
 ) -> LLMPlayer:
     """Build the player for an `openai-completions` or `anthropic-messages` provider."""
     url, token = model.provider.url, model.token
     key = token or "unused"  # the clients refuse an empty key; the header is omitted below
     settings = ModelSettings()
+    extra_body = dict(extras.body)
     if model.spec.max_tokens:
         settings["max_tokens"] = model.spec.max_tokens
     if model.provider.api == "anthropic-messages":
@@ -163,8 +165,10 @@ def create_llm_player(
             settings["openai_reasoning_effort"] = effort
         if model.spec.reasoning_budget:
             # llama.cpp's field name; other servers ignore it or use their own (configuration docs).
-            settings["extra_body"] = {"reasoning_budget_tokens": model.spec.reasoning_budget}
+            extra_body["reasoning_budget_tokens"] = model.spec.reasoning_budget
         omit = openai.Omit()
+    if extra_body:
+        settings["extra_body"] = extra_body
     settings["extra_headers"] = dict(model.provider.headers)
     if not token:
         # Without a token no Authorization header is sent (both SDKs send the key as a

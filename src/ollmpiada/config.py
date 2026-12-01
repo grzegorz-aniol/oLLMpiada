@@ -3,8 +3,9 @@
 import json
 import logging
 import os
+import shlex
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -12,6 +13,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     ValidationError,
     field_validator,
     model_validator,
@@ -105,6 +107,42 @@ class ModelSpec(Strict):
     max_tokens: Annotated[int, Field(ge=1)] | None = None
     reasoning_budget: Annotated[int, Field(ge=1)] | None = None
     output_mode: OutputMode = "tool"
+
+
+class RequestExtras(Strict):
+    """Fields an experiment adds to every request to a model, on top of what the player sends."""
+
+    body: dict[Annotated[str, Field(min_length=1)], JsonValue] = {}
+    """Top-level fields of the request body, for any API."""
+    question: dict[Annotated[str, Field(min_length=1)], JsonValue] = {}
+    """Fields of every question, for systemone models."""
+
+
+NO_EXTRAS = RequestExtras()
+
+
+class Variant(Strict):
+    """How an experiment runs a model differently from its plain config."""
+
+    request: RequestExtras = NO_EXTRAS
+    server_args: tuple[Annotated[str, Field(min_length=1)], ...] = ()
+    """Arguments appended to the provider's `start` command."""
+
+    def as_json(self) -> dict[str, JsonValue]:
+        """Only the parts that are set, as `experiment.json` spells them; empty for a plain
+        model."""
+        return self.model_dump(mode="json", exclude_defaults=True)
+
+    def apply(self, model: Model) -> Model:
+        """The model with the server arguments in its provider's `start` command."""
+        if not self.server_args:
+            return model
+        start = f"{model.provider.start} {shlex.join(self.server_args)}"
+        provider = model.provider.model_copy(update={"start": start})
+        return replace(model, provider=provider)
+
+
+PLAIN = Variant()
 
 
 class ModelsFile(Strict):

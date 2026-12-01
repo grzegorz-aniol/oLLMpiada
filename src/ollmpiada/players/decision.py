@@ -7,7 +7,7 @@ from collections.abc import Collection, Mapping
 
 import httpx
 
-from ollmpiada.config import Model, ModelSpec
+from ollmpiada.config import NO_EXTRAS, Model, ModelSpec, RequestExtras
 from ollmpiada.players.base import (
     PermanentError,
     TransportError,
@@ -31,10 +31,12 @@ class DecisionPlayer:
         model: Model,
         *,
         timeout_s: float,
+        extras: RequestExtras = NO_EXTRAS,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.name = name
         self._model = model
+        self._extras = extras
         self._timeout_s = timeout_s
         self._transport = transport
 
@@ -56,7 +58,11 @@ class DecisionPlayer:
         Raises:
             TransportError: The call failed or the server reported an error.
         """
-        payload = {"model": self._model.spec.model, "state": state, "questions": questions}
+        payload = {
+            "model": self._model.spec.model,
+            "state": state,
+            "questions": {name: q | self._extras.question for name, q in questions.items()},
+        } | self._extras.body
         headers = dict(self._model.provider.headers)
         if self._model.token:
             headers["Authorization"] = f"Bearer {self._model.token}"

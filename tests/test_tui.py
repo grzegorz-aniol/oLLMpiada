@@ -51,7 +51,7 @@ def scripted(monkeypatch, models_file):
     answering the warm-up call before their script, and start no engine."""
     scripts: dict[str, list] = {}
 
-    def fake_create(name, models, *, timeout_s):
+    def fake_create(name, models, *, timeout_s, extras):
         resolve_player(name, models)
         return ScriptedPlayer(name, [WARM_UP, *scripts[name]])
 
@@ -376,7 +376,7 @@ def card_players(monkeypatch, models_file):
     """Make `run` use players that pick a card from the legal list: local-llm the first
     listed, basal-mini the last."""
 
-    def fake_create(name, models, *, timeout_s):
+    def fake_create(name, models, *, timeout_s, extras):
         resolve_player(name, models)
         return PickingPlayer(name, 0 if name == "local-llm" else -1)
 

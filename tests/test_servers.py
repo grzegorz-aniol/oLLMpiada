@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from ollmpiada.config import Model, ModelSpec, Provider
+from ollmpiada.config import Model, ModelSpec, Provider, Variant
 from ollmpiada.servers import ServerError, Servers, same_model, served_models
 from tests.fakes import FakeServer, free_port, gone
 
@@ -24,6 +24,11 @@ def models(*items: Model) -> dict[str, Model]:
     return {m.id: m for m in items}
 
 
+def group_in(pid_file: Path) -> int:
+    """The process group a PID file names in its first line; the start command follows."""
+    return int(pid_file.read_text().partition("\n")[0])
+
+
 @pytest.fixture
 def pid_dir(tmp_path):
     """The PID file folder; groups still named there when a test ends are killed."""
@@ -31,7 +36,7 @@ def pid_dir(tmp_path):
     yield path
     for pid_file in path.glob("*.pid"):
         try:
-            os.killpg(int(pid_file.read_text()), signal.SIGKILL)
+            os.killpg(group_in(pid_file), signal.SIGKILL)
         except OSError:
             pass
 
@@ -54,7 +59,7 @@ def test_start_waits_until_the_model_is_listed_and_stop_ends_the_whole_group(
     with servers(pid_dir, basal) as s:
         s.prepare([basal])
         assert served_models(fake.url) == [listed]
-        pgid = int((pid_dir / "basal.pid").read_text())
+        pgid = group_in(pid_dir / "basal.pid")
         child = fake.child
         assert os.getpgid(child) == pgid
     assert gone(child) and gone(pgid)
@@ -214,6 +219,71 @@ def test_preparation_order_across_competitions(tmp_path, pid_dir):
     assert gone(second.child)
 
 
+def test_a_server_is_restarted_when_the_server_args_change_and_only_then(tmp_path, pid_dir):
+    fake = FakeServer(tmp_path, "basal", "--models", "Org/Model-GGUF")
+    basal = model("basal", start=fake.command, models_url=fake.url)
+    two_orders = Variant(server_args=("--delay", "0.1")).apply(basal)
+    said: list[str] = []
+    with servers(pid_dir, basal, said=said) as s:
+        pids = []
+        for players in ([basal], [two_orders], [two_orders], [basal]):
+            s.prepare(players)
+            pids.append(group_in(pid_dir / "basal.pid"))
+            assert (pid_dir / "basal.pid").read_text().partition("\n")[2] == players[
+                0
+            ].provider.start
+        assert pids[1] == pids[2] and len(set(pids)) == 3
+    assert [text.split(" (")[0] for text in said if "is ready" not in text] == [
+        "Starting the server of basal",
+        "Stopping the server of basal",
+        "Starting the server of basal",
+        "Stopping the server of basal",
+        "Starting the server of basal",
+        "Stopping the server of basal",
+    ]
+
+
+@pytest.mark.parametrize("recorded", ["the command of another experiment", None])
+def test_an_adopted_server_with_another_or_unknown_command_is_restarted(
+    tmp_path, pid_dir, recorded
+):
+    fake = FakeServer(tmp_path, "basal", "--models", "Org/Model-GGUF")
+    basal = model("basal", start=fake.command, models_url=fake.url)
+    pgid = start_detached(fake)
+    pid_dir.mkdir()
+    (pid_dir / "basal.pid").write_text(str(pgid) if recorded is None else f"{pgid}\n{recorded}")
+    with servers(pid_dir, basal) as s:
+        s.prepare([basal])
+        assert group_in(pid_dir / "basal.pid") != pgid
+    assert gone(pgid)
+
+
+def test_an_adopted_server_with_the_wanted_command_stays_up(tmp_path, pid_dir):
+    fake = FakeServer(tmp_path, "basal", "--models", "Org/Model-GGUF")
+    basal = model("basal", start=fake.command, models_url=fake.url)
+    pgid = start_detached(fake)
+    pid_dir.mkdir()
+    (pid_dir / "basal.pid").write_text(f"{pgid}\n{fake.command}")
+    with servers(pid_dir, basal) as s:
+        s.prepare([basal])
+        assert group_in(pid_dir / "basal.pid") == pgid
+
+
+def test_a_server_the_runner_does_not_own_fails_the_start_instead_of_passing_for_it(
+    tmp_path, pid_dir
+):
+    fake = FakeServer(tmp_path, "basal", "--models", "Org/Model-GGUF")
+    basal = model("basal", start=fake.command, models_url=fake.url)
+    pgid = start_detached(fake)
+    try:
+        with servers(pid_dir, basal) as s:
+            with pytest.raises(ServerError, match="another server already answers"):
+                s.prepare([basal])
+        assert not gone(fake.child)
+    finally:
+        os.killpg(pgid, signal.SIGKILL)
+
+
 def reaped(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -228,7 +298,7 @@ def test_a_server_that_exited_between_competitions_is_started_again(tmp_path, pi
     said: list[str] = []
     with servers(pid_dir, basal, said=said) as s:
         s.prepare([basal])
-        crashed, child = int((pid_dir / "basal.pid").read_text()), fake.child
+        crashed, child = group_in(pid_dir / "basal.pid"), fake.child
         os.killpg(crashed, signal.SIGKILL)  # as the kernel kills a server out of memory
         # The child's zombie, reaped by init, would keep the group signalable; the leader's
         # is reaped by the runner.
@@ -238,7 +308,7 @@ def test_a_server_that_exited_between_competitions_is_started_again(tmp_path, pi
         assert gone(crashed) and reaped(child), "the killed server's processes outlived 5 s"
         s.prepare([basal])
         assert served_models(fake.url) == ["Org/Model-GGUF"]
-        assert int((pid_dir / "basal.pid").read_text()) != crashed
+        assert group_in(pid_dir / "basal.pid") != crashed
     actions = [text.split(" (")[0] for text in said if "is ready" not in text]
     assert actions == [
         "Starting the server of basal",

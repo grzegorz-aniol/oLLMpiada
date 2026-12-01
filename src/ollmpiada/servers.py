@@ -5,7 +5,7 @@ import os
 import signal
 import subprocess
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,16 +51,24 @@ def cleanups(providers: Iterable[Provider]) -> tuple[str, ...]:
     return tuple(p.name for p in providers if p.cleanup)
 
 
-def plan(providers: Iterable[Provider], running: Iterable[str], used: set[str]) -> Plan:
-    """The preparation for a competition whose players use the providers named `used`, while
-    the owned servers named `running` are up."""
+def plan(
+    providers: Iterable[Provider], running: Mapping[str, str], used: Mapping[str, Provider]
+) -> Plan:
+    """The preparation for a competition whose players use the providers `used` (by name, with
+    the start command this competition wants), while the owned servers `running` are up, each
+    with the start command it was started with. A server started with another command is
+    stopped and started again."""
     providers = list(providers)
-    running = list(running)
+    stop = tuple(
+        name for name, start in running.items() if name not in used or used[name].start != start
+    )
     return Plan(
-        stop=tuple(name for name in running if name not in used),
+        stop=stop,
         cleanup=cleanups(providers),
         start=tuple(
-            p.name for p in providers if p.start and p.name in used and p.name not in running
+            name
+            for name in (p.name for p in providers)
+            if name in used and used[name].start and (name not in running or name in stop)
         ),
     )
 
@@ -96,10 +104,11 @@ def same_model(wanted: str, listed: str) -> bool:
 
 @dataclass
 class _Server:
-    """An owned server's process group; `process` is the group leader when this runner
-    started it, None when it was adopted from a PID file."""
+    """An owned server's process group and the command that started it; `process` is the
+    group leader when this runner started it, None when it was adopted from a PID file."""
 
     pgid: int
+    start: str
     process: subprocess.Popen[bytes] | None = None
 
     def alive(self) -> bool:
@@ -160,24 +169,26 @@ class Servers:
 
     def prepare(self, players: Iterable[Model]) -> None:
         """Make the servers ready for a competition of these players: stop the owned servers
-        they do not use, run every `cleanup`, start their owned servers that are not up (again,
-        when one has exited), and wait until each lists its players' models.
+        they do not use or that were started with another command, run every `cleanup`, start
+        their owned servers that are not up (again, when one has exited), and wait until each
+        lists its players' models.
 
         Raises:
             ServerError: A cleanup failed, or a server did not start or get ready; an owned
                 server that did not get ready is stopped.
         """
         players = list(players)
-        used = {m.provider.name for m in players}
+        used = {m.provider.name: m.provider for m in players}
         self._prepared = True
         self._forget_exited()
-        steps = plan(self._providers.values(), self._owned, used)
+        running = {name: server.start for name, server in self._owned.items()}
+        steps = plan(self._providers.values(), running, used)
         for name in steps.stop:
             self._stop(name)
         for name in steps.cleanup:
             self._cleanup(self._providers[name])
         for name in steps.start:
-            self._start(self._providers[name])
+            self._start(used[name])
         for name in sorted(used):
             provider = self._providers[name]
             if provider.models_url:
@@ -220,7 +231,8 @@ class Servers:
     def _adopt(self, name: str) -> None:
         path = self._pid_file(name)
         try:
-            pgid = int(path.read_text())
+            group, _, start = path.read_text().partition("\n")
+            pgid = int(group)
             written = path.stat().st_mtime
         except OSError, ValueError:
             return
@@ -229,11 +241,17 @@ class Servers:
         if not _group_started_by(pgid, written):
             path.unlink(missing_ok=True)
             return
-        self._owned[name] = _Server(pgid)
+        self._owned[name] = _Server(pgid, start)
         self._say(f"Adopted the running server of {name} (process group {pgid})")
 
     def _start(self, provider: Provider) -> None:
         assert provider.start
+        if provider.models_url and served_models(provider.models_url) is not None:
+            # It would pass for ours, whatever it was started with.
+            raise ServerError(
+                f"another server already answers at {provider.models_url} "
+                f"of {provider.name}; stop it first"
+            )
         output = self._log_file(provider.name)
         self._say(f"Starting the server of {provider.name} (output in {output})")
         try:
@@ -251,8 +269,9 @@ class Servers:
                 )
             # Owned before the PID file is written, so a server whose file cannot be
             # written is still stopped.
-            self._owned[provider.name] = _Server(process.pid, process)
-            self._pid_file(provider.name).write_text(str(process.pid))
+            self._owned[provider.name] = _Server(process.pid, provider.start, process)
+            # With the command, so a runner that adopts the server knows how it was started.
+            self._pid_file(provider.name).write_text(f"{process.pid}\n{provider.start}")
         except OSError as e:
             raise ServerError(f"the server of {provider.name} did not start: {e}") from e
 
