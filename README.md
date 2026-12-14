@@ -229,6 +229,14 @@ Chess is complete: `models`, `probe`, `run` and `show` work with real models;
 Bridge card play runs end to end with scripted players; the first runs with real
 models are next.
 
+## Results
+
+[Chess results, 2026-11-23](https://grzegorz-aniol.github.io/ollmpiada-2026-11-23/):
+a leaderboard, head-to-head scores, how games ended, draw offers and
+resignations, and cost per model for Bielik, Qwen, Claude Haiku and a basal
+decision model. Every pair played 30 games, all models without reasoning
+(effort `none`).
+
 ## Documentation
 
 - [docs/README.md](docs/README.md) - documentation index.
